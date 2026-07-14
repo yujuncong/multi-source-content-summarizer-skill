@@ -104,7 +104,7 @@ async function pruneBackups(filePath: string, maximum: number, mode?: number): P
 function mergeEnvironment(existing: string | undefined, secrets: Readonly<Record<string, string>>): string {
   const managedNames = new Set(["BAIDU_ACCESS_TOKEN", "X_USER_ACCESS_TOKEN", "BILIBILI_COOKIE", "FEISHU_APP_SECRET"]);
   const replacements = new Map(Object.entries(secrets).map(([key, value]) => [secretEnvironmentName(key), value]));
-  if (existing === undefined && replacements.size === 0) return "";
+  if ((existing === undefined || existing.length === 0) && replacements.size === 0) return "";
   const emitted = new Set<string>();
   const lines = (existing ?? "").split(/\r?\n/).flatMap((line) => {
     const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line);
