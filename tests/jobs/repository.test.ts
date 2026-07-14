@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type Database from "better-sqlite3";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { openDatabase } from "../../src/db/database.js";
@@ -51,6 +51,25 @@ describe("JobRepository", () => {
 
     expect(second.id).toBe(first.id);
     expect(database.prepare("SELECT count(*) AS count FROM source_versions").get()).toEqual({ count: 1 });
+  });
+
+  it("persists only a sanitized source DTO", () => {
+    const { database, repository } = createRepository();
+    const source = {
+      ...fixtureJob().source,
+      canonicalUrl:
+        "https://username:password@example.com/watch/item?access_token=secret&signature=signed#private",
+      apiKey: "runtime-secret",
+    };
+
+    const created = repository.create(fixtureJob({ source } as CreateJobInput));
+    const raw = database.prepare("SELECT source_json FROM jobs WHERE id = ?").pluck().get(created.id) as string;
+
+    expect(created.source).toEqual({
+      ...fixtureJob().source,
+      canonicalUrl: "https://example.com/watch/item",
+    });
+    expect(raw).not.toMatch(/username|password|access_token|signature|apiKey|runtime-secret|secret|signed/);
   });
 
   it("gets and lists durable jobs with UTC ISO timestamps", () => {
@@ -130,16 +149,21 @@ describe("JobRepository", () => {
     });
   });
 
-  it("claims each queued job at most once", () => {
-    const { database, repository } = createRepository();
-    const first = repository.create(fixtureJob({ sourceKey: "web:first:v1" }));
-    const second = repository.create(fixtureJob({ sourceKey: "web:second:v1" }));
+  it("claims a job once across independent database connections and releases busy locks", () => {
+    const { database: firstDatabase, path, repository: firstRepository } = createRepository();
+    const created = firstRepository.create(fixtureJob());
+    const secondDatabase = openDatabase(path);
+    openDatabases.push(secondDatabase);
+    secondDatabase.pragma("busy_timeout = 1");
+    const secondRepository = new JobRepository(secondDatabase);
 
-    expect(repository.claimNext()?.id).toBe(first.id);
-    expect(new JobRepository(database).claimNext()?.id).toBe(second.id);
-    expect(repository.claimNext()).toBeUndefined();
-    expect(repository.get(first.id)).toMatchObject({ state: "acquiring" });
-    expect(repository.get(second.id)).toMatchObject({ state: "acquiring" });
+    firstDatabase.exec("BEGIN IMMEDIATE");
+    expect(() => secondRepository.claimNext()).toThrow(/busy|locked/i);
+    firstDatabase.exec("ROLLBACK");
+
+    expect(secondRepository.claimNext()?.id).toBe(created.id);
+    expect(firstRepository.claimNext()).toBeUndefined();
+    expect(firstRepository.get(created.id)).toMatchObject({ state: "acquiring" });
   });
 
   it("marks a digest date only once", () => {
@@ -150,5 +174,30 @@ describe("JobRepository", () => {
 
     expect(second).toEqual(first);
     expect(first.sentAt).toMatch(/Z$/);
+  });
+
+  it.each(["2026-7-15", "2026-07-15T00:00:00Z", "2026-02-29", "2026-13-01", "not-a-date"])(
+    "rejects invalid digest date %s",
+    (digestDate) => {
+      const { repository } = createRepository();
+
+      expect(() => repository.markDigestSent(digestDate)).toThrow(/digest date/i);
+    },
+  );
+
+  it("closes the database when migration fails so its file can be replaced", () => {
+    const directory = mkdtempSync(join(tmpdir(), "mscs-bad-schema-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "jobs.sqlite");
+    const incompatible = new Database(path);
+    incompatible.exec("CREATE TABLE jobs (id TEXT PRIMARY KEY)");
+    incompatible.close();
+
+    expect(() => openDatabase(path)).toThrow();
+    rmSync(path, { force: true });
+
+    const rebuilt = openDatabase(path);
+    openDatabases.push(rebuilt);
+    expect(rebuilt.prepare("SELECT count(*) AS count FROM jobs").get()).toEqual({ count: 0 });
   });
 });

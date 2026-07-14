@@ -78,6 +78,47 @@ function serializeError(error: AppError): string {
   });
 }
 
+function sanitizeCanonicalUrl(value: string): string | undefined {
+  try {
+    const url = new URL(value);
+    url.username = "";
+    url.password = "";
+    url.search = "";
+    url.hash = "";
+    return url.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+function toPersistedSource(source: SourceDescriptor): SourceDescriptor {
+  const persisted: SourceDescriptor = {
+    kind: source.kind,
+    contentId: source.contentId,
+    title: source.title,
+    canProcess: source.canProcess,
+    media: source.media,
+  };
+  if (source.author !== undefined) persisted.author = source.author;
+  if (source.canonicalUrl !== undefined) {
+    const canonicalUrl = sanitizeCanonicalUrl(source.canonicalUrl);
+    if (canonicalUrl !== undefined) persisted.canonicalUrl = canonicalUrl;
+  }
+  if (source.publishedAt !== undefined) persisted.publishedAt = source.publishedAt;
+  if (source.reason !== undefined) persisted.reason = source.reason;
+  return persisted;
+}
+
+function assertDigestDate(digestDate: string): void {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(digestDate)) {
+    throw new RangeError("digest date must be a valid YYYY-MM-DD UTC calendar date");
+  }
+  const parsed = new Date(`${digestDate}T00:00:00.000Z`);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== digestDate) {
+    throw new RangeError("digest date must be a valid YYYY-MM-DD UTC calendar date");
+  }
+}
+
 export class JobRepository {
   constructor(private readonly database: Database.Database) {}
 
@@ -89,6 +130,7 @@ export class JobRepository {
 
     const id = randomUUID();
     const now = new Date().toISOString();
+    const source = toPersistedSource(input.source);
     const insert = this.database.transaction(() => {
       this.database
         .prepare(
@@ -96,7 +138,7 @@ export class JobRepository {
             (id, source_key, source_json, state, checkpoint_state, created_at, updated_at)
            VALUES (?, ?, ?, 'queued', 'queued', ?, ?)`,
         )
-        .run(id, input.sourceKey, JSON.stringify(input.source), now, now);
+        .run(id, input.sourceKey, JSON.stringify(source), now, now);
       const job = this.database
         .prepare("SELECT * FROM jobs WHERE source_key = ?")
         .get(input.sourceKey) as JobRow;
@@ -165,6 +207,7 @@ export class JobRepository {
   }
 
   markDigestSent(digestDate: string): DigestRecord {
+    assertDigestDate(digestDate);
     const id = randomUUID();
     const now = new Date().toISOString();
     this.database
