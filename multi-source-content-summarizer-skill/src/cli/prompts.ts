@@ -1,11 +1,12 @@
 import { createInterface, type Interface } from "node:readline/promises";
-import type { Readable, Writable } from "node:stream";
+import { Writable, type Readable } from "node:stream";
 
 export const DEFAULT_OPERATION_TIMEOUT_MS = 10_000;
 
 export interface PromptIo {
   readonly questions?: readonly string[];
   ask(question: string, signal: AbortSignal): Promise<string>;
+  askSecret(question: string, signal: AbortSignal): Promise<string>;
 }
 
 export interface PromptOptions {
@@ -62,17 +63,65 @@ export class ScriptedPromptIo implements PromptIo {
     if (answer === undefined) throw new Error(`No scripted answer remains for: ${question}`);
     return answer;
   }
+
+  askSecret(question: string, signal: AbortSignal): Promise<string> {
+    return this.ask(question, signal);
+  }
+}
+
+type QuestionInterface = Pick<Interface, "question" | "close">;
+
+export interface ReadlinePromptDependencies {
+  isTty?: boolean;
+  createInterface?: (options: { input: Readable; output: Writable }) => QuestionInterface;
+}
+
+class MaskingWritable extends Writable {
+  muted = false;
+
+  constructor(readonly target: Writable) {
+    super();
+  }
+
+  override _write(chunk: Buffer | string, encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
+    if (this.muted) {
+      callback();
+      return;
+    }
+    this.target.write(chunk, encoding, callback);
+  }
 }
 
 export class ReadlinePromptIo implements PromptIo {
-  readonly #readline: Interface;
+  readonly #readline: QuestionInterface;
+  readonly #output: Writable;
+  readonly #maskedOutput: MaskingWritable;
+  readonly #isTty: boolean;
 
-  constructor(input: Readable = process.stdin, output: Writable = process.stdout) {
-    this.#readline = createInterface({ input, output });
+  constructor(
+    input: Readable = process.stdin,
+    output: Writable = process.stdout,
+    dependencies: ReadlinePromptDependencies = {},
+  ) {
+    this.#output = output;
+    this.#maskedOutput = new MaskingWritable(output);
+    this.#isTty = dependencies.isTty ?? Boolean((input as Readable & { isTTY?: boolean }).isTTY);
+    this.#readline = (dependencies.createInterface ?? createInterface)({ input, output: this.#maskedOutput });
   }
 
   ask(question: string, signal: AbortSignal): Promise<string> {
     return this.#readline.question(`${question}: `, { signal });
+  }
+
+  async askSecret(question: string, signal: AbortSignal): Promise<string> {
+    this.#output.write(`${question}: `);
+    this.#maskedOutput.muted = true;
+    try {
+      return await this.#readline.question("", { signal });
+    } finally {
+      this.#maskedOutput.muted = false;
+      if (this.#isTty) this.#output.write("\n");
+    }
   }
 
   close(): void {
@@ -87,6 +136,16 @@ export async function askRequired(
 ): Promise<string> {
   const answer = (await withAbortTimeout((signal) => io.ask(question, signal), options)).trim();
   if (!answer) throw new Error("A non-empty answer is required");
+  return answer;
+}
+
+export async function askSecretRequired(
+  io: PromptIo,
+  question: string,
+  options: PromptOptions = {},
+): Promise<string> {
+  const answer = (await withAbortTimeout((signal) => io.askSecret(question, signal), options)).trim();
+  if (!answer) throw new Error("A non-empty secret is required");
   return answer;
 }
 

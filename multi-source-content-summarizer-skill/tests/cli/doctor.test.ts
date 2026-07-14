@@ -211,11 +211,29 @@ describe("runDoctor", () => {
   });
 
   it("rejects a Baidu HTTP 200 business error envelope", async () => {
+    const token = "baidu-query-secret";
+    let requested = "";
     const probes = createSystemDoctorProbes({
-      async fetch() { return Response.json({ error_code: 110, error_msg: "Access token invalid" }); },
+      async fetch(input) {
+        requested = String(input);
+        throw new Error(`request failed: ${requested}`);
+      },
     });
+    const config: DoctorConfig = {
+      models: {
+        transcription: { model: "a" }, vision: { model: "b" }, summary: { model: "c" },
+      },
+      connectors: { baidu: { enabled: true } },
+      secrets: { baiduAccessToken: token },
+    };
+    const fake = fakeProbes();
+    fake.api = probes.api;
+    const report = await runDoctor(config, fake);
 
-    await expect(probes.api({ service: "baidu", url: "https://openapi.baidu.com/read", method: "GET" }))
+    expect(new URL(requested).searchParams.get("access_token")).toBe(token);
+    expect(JSON.stringify(report)).not.toContain(token);
+    expect(formatDoctorReport(report)).not.toContain(token);
+    await expect(probes.api({ service: "baidu", url: "https://openapi.baidu.com/read?access_token=other", method: "GET" }))
       .resolves.toMatchObject({ ok: false });
   });
 

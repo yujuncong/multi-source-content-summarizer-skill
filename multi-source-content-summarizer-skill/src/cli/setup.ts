@@ -1,4 +1,4 @@
-import { askRequired, askYesNo, type PromptIo, type PromptOptions } from "./prompts.js";
+import { askRequired, askSecretRequired, askYesNo, type PromptIo, type PromptOptions } from "./prompts.js";
 
 export type ModelCapability = "transcription" | "vision" | "summary";
 export type ModelProvider = "openai" | "openai-compatible";
@@ -97,7 +97,7 @@ export async function runSetup(
 
   const baiduEnabled = await askYesNo(io, "Enable Baidu OAuth connector?", options);
   if (baiduEnabled) {
-    secrets.baiduAccessToken = await askRequired(
+    secrets.baiduAccessToken = await askSecretRequired(
       io,
       "Baidu OAuth access token from the completed authorization-code flow (stored in environment only)",
       options,
@@ -109,13 +109,13 @@ export async function runSetup(
 
   const xEnabled = await askYesNo(io, "Enable X OAuth 2.0 PKCE user-context read-only connector?", options);
   if (xEnabled) {
-    secrets.xUserAccessToken = await askRequired(io, "X OAuth 2.0 PKCE user access token (stored in environment only)", options);
+    secrets.xUserAccessToken = await askSecretRequired(io, "X OAuth 2.0 PKCE user access token (stored in environment only)", options);
   }
   const x = xEnabled ? { enabled: true, authMode: "oauth2-pkce-user" as const } : { enabled: false };
 
   const bilibiliEnabled = await askYesNo(io, "Enable Bilibili authenticated mode?", options);
   if (bilibiliEnabled) {
-    secrets.bilibiliCookie = await askRequired(io, "Bilibili cookie (stored in environment only)", options);
+    secrets.bilibiliCookie = await askSecretRequired(io, "Bilibili cookie (stored in environment only)", options);
   }
   const bilibili = bilibiliEnabled
     ? { enabled: true, authMode: "cookie" as const }
@@ -135,7 +135,7 @@ export async function runSetup(
       }
     : { enabled: false };
   if (feishuEnabled) {
-    secrets.feishuAppSecret = await askRequired(io, "Feishu app secret (stored in environment only)", options);
+    secrets.feishuAppSecret = await askSecretRequired(io, "Feishu app secret (stored in environment only)", options);
   }
 
   const result = { models, connectors: { baidu, x, bilibili, obsidian, feishu } } as SetupResult;

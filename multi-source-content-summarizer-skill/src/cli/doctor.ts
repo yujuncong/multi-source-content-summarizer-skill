@@ -286,9 +286,12 @@ function apiRequest(service: "x" | "baidu", secrets: DoctorConfig["secrets"]): A
   }
   return {
     service,
-    url: "https://openapi.baidu.com/rest/2.0/passport/users/getInfo",
+    url: (() => {
+      const url = new URL("https://openapi.baidu.com/rest/2.0/passport/users/getInfo");
+      if (secrets?.baiduAccessToken) url.searchParams.set("access_token", secrets.baiduAccessToken);
+      return url.toString();
+    })(),
     method: "GET",
-    headers: secrets?.baiduAccessToken ? { Authorization: `Bearer ${secrets.baiduAccessToken}` } : undefined,
   };
 }
 

@@ -1,4 +1,4 @@
-import { chmod, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { chmod, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { parse as parseEnv } from "dotenv";
@@ -50,29 +50,55 @@ async function readOptional(filePath: string): Promise<string | undefined> {
 }
 
 async function atomicWriteWithBackup(filePath: string, content: string, mode?: number): Promise<void> {
-  const nonce = randomUUID();
+  const nonce = `${Date.now().toString().padStart(13, "0")}-${process.hrtime.bigint().toString().padStart(20, "0")}-${randomUUID()}`;
   const temporaryPath = `${filePath}.tmp-${nonce}`;
   const backupPath = `${filePath}.bak-${nonce}`;
   let backedUp = false;
   let installed = false;
   await writeFile(temporaryPath, content, { encoding: "utf8", flag: "wx", ...(mode ? { mode } : {}) });
-  if (mode) await chmod(temporaryPath, mode);
+  const tightenPermissions = async (target: string) => {
+    if (!mode) return;
+    try {
+      await chmod(target, mode);
+    } catch (error) {
+      if (process.platform !== "win32") throw error;
+    }
+  };
+  await tightenPermissions(temporaryPath);
   try {
     try {
+      await tightenPermissions(filePath);
       await rename(filePath, backupPath);
       backedUp = true;
+      await tightenPermissions(backupPath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     await rename(temporaryPath, filePath);
     installed = true;
-    if (mode) await chmod(filePath, mode);
+    await tightenPermissions(filePath);
   } catch (error) {
     await unlink(temporaryPath).catch(() => undefined);
     if (installed) await unlink(filePath).catch(() => undefined);
     if (backedUp) await rename(backupPath, filePath).catch(() => undefined);
     throw error;
   }
+}
+
+async function pruneBackups(filePath: string, maximum: number, mode?: number): Promise<void> {
+  const directory = path.dirname(filePath);
+  const prefix = `${path.basename(filePath)}.bak-`;
+  const backups = (await readdir(directory)).filter((name) => name.startsWith(prefix)).sort().reverse();
+  for (const name of backups.slice(0, maximum)) {
+    if (mode) {
+      try {
+        await chmod(path.join(directory, name), mode);
+      } catch (error) {
+        if (process.platform !== "win32") throw error;
+      }
+    }
+  }
+  for (const name of backups.slice(maximum)) await unlink(path.join(directory, name));
 }
 
 function mergeEnvironment(existing: string | undefined, secrets: Readonly<Record<string, string>>): string {
@@ -107,6 +133,8 @@ export async function writeSetupFiles(result: SetupResult, cwd: string): Promise
   const envText = mergeEnvironment(await readOptional(envPath), result.secrets);
   await atomicWriteWithBackup(configPath, configText);
   await atomicWriteWithBackup(envPath, envText, 0o600);
+  await pruneBackups(configPath, 3);
+  await pruneBackups(envPath, 3, 0o600);
 }
 
 function modelBaseUrl(selection: ModelSelection): string {
