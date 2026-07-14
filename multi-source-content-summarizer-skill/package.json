@@ -7,17 +7,17 @@
     "node": ">=22.0.0"
   },
   "bin": {
-    "mscs": "./dist/index.js",
-    "mscs-mcp": "./dist/index.js"
+    "mscs": "./dist/cli.js",
+    "mscs-mcp": "./dist/mcp-cli.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",
-    "setup": "tsx src/index.ts setup",
-    "doctor": "tsx src/index.ts doctor",
-    "mcp": "tsx src/index.ts mcp",
-    "worker": "tsx src/index.ts worker",
-    "digest": "tsx src/index.ts digest"
+    "setup": "tsx src/cli.ts setup",
+    "doctor": "tsx src/cli.ts doctor",
+    "mcp": "tsx src/mcp-cli.ts",
+    "worker": "tsx src/cli.ts worker",
+    "digest": "tsx src/cli.ts digest"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
