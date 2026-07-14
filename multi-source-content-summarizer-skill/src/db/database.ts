@@ -12,8 +12,17 @@ export function openDatabase(location: DatabaseLocation): Database.Database {
   const path = typeof location === "string" ? location : join(location.cacheRoot, "jobs.sqlite");
   mkdirSync(dirname(path), { recursive: true });
   const database = new Database(path);
-  database.pragma("foreign_keys = ON");
-  database.pragma("busy_timeout = 5000");
-  migrate(database);
-  return database;
+  try {
+    database.pragma("foreign_keys = ON");
+    database.pragma("busy_timeout = 5000");
+    migrate(database);
+    return database;
+  } catch (error) {
+    try {
+      database.close();
+    } catch {
+      // Preserve the initialization error after making the best effort to release the file handle.
+    }
+    throw error;
+  }
 }
