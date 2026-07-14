@@ -51,6 +51,6 @@ export function runMcpCli(args: readonly string[], io: CliIo = defaultIo): numbe
     return 1;
   }
 
-  io.writeOutput("mcp command scaffold is ready.");
-  return 0;
+  io.writeError("MCP transport is not implemented or configured.");
+  return 1;
 }

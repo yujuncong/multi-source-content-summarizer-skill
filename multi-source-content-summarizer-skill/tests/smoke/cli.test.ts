@@ -42,11 +42,11 @@ describe("CLI entrypoints", () => {
     expect(capture.errors.join("\n")).toContain("Usage: mscs <command>");
   });
 
-  it("starts the MCP scaffold with visible output", () => {
+  it("fails clearly when the MCP transport is not implemented", () => {
     const capture = captureIo();
 
-    expect(runMcpCli([], capture.io)).toBe(0);
-    expect(capture.output).toEqual(["mcp command scaffold is ready."]);
-    expect(capture.errors).toEqual([]);
+    expect(runMcpCli([], capture.io)).not.toBe(0);
+    expect(capture.output).toEqual([]);
+    expect(capture.errors.join("\n")).toContain("MCP transport is not implemented or configured.");
   });
 });
