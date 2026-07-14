@@ -1,0 +1,116 @@
+import type { AppError } from "./errors.js";
+
+export type SourceKind = "baidu" | "bilibili" | "x" | "web";
+export type JobState =
+  | "queued"
+  | "acquiring"
+  | "transcribing"
+  | "analyzing"
+  | "summarizing"
+  | "publishing"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface SourceDescriptor {
+  kind: SourceKind;
+  contentId: string;
+  title: string;
+  author?: string;
+  canonicalUrl?: string;
+  publishedAt?: string;
+  canProcess: boolean;
+  reason?: string;
+  media: "video" | "audio" | "text" | "mixed";
+}
+
+export interface TranscriptSegment {
+  startMs: number;
+  endMs: number;
+  text: string;
+  speaker?: string;
+}
+
+export interface FrameEvidence {
+  timestampMs: number;
+  path: string;
+  score: number;
+  ocrText: string;
+  reason: string[];
+}
+
+export interface KnowledgeCard {
+  slug: string;
+  title: string;
+  summary: string;
+  body: string;
+  links: string[];
+  provenance: "extracted" | "inferred" | "ambiguous";
+}
+
+export interface SummaryResult {
+  abstract: string;
+  sections: Array<{
+    title: string;
+    body: string;
+    evidence: Array<{ timestampMs?: number; framePath?: string; sourceQuote?: string }>;
+  }>;
+  cards: KnowledgeCard[];
+}
+
+export interface AdapterInput {
+  source: string;
+  signal: AbortSignal;
+}
+
+export interface AcquiredSource {
+  descriptor: SourceDescriptor;
+  files: string[];
+  text?: string;
+}
+
+export interface SourceConnector {
+  /** @throws {AppError} */
+  inspect(input: AdapterInput): Promise<SourceDescriptor>;
+  /** @throws {AppError} */
+  acquire(input: AdapterInput, targetDir: string): Promise<AcquiredSource>;
+}
+
+export interface TranscriptionProvider {
+  /** @throws {AppError} */
+  transcribe(input: { mediaPath: string; signal: AbortSignal }): Promise<TranscriptSegment[]>;
+}
+
+export interface VisionProvider {
+  /** @throws {AppError} */
+  analyze(input: { mediaPath: string; targetDir: string; signal: AbortSignal }): Promise<FrameEvidence[]>;
+}
+
+export interface SummaryProvider {
+  /** @throws {AppError} */
+  summarize(input: {
+    source: SourceDescriptor;
+    transcript: TranscriptSegment[];
+    frames: FrameEvidence[];
+    sourceText?: string;
+    signal: AbortSignal;
+  }): Promise<SummaryResult>;
+}
+
+export interface OutputAdapter {
+  /** @throws {AppError} */
+  publish(input: {
+    source: SourceDescriptor;
+    summary: SummaryResult;
+    signal: AbortSignal;
+  }): Promise<{ location: string }>;
+}
+
+export interface NotificationAdapter {
+  /** @throws {AppError} */
+  sendDigest(input: {
+    completed: Array<{ source: SourceDescriptor; summary: SummaryResult }>;
+    failed: Array<{ source?: SourceDescriptor; error: AppError }>;
+    signal: AbortSignal;
+  }): Promise<void>;
+}
