@@ -151,6 +151,30 @@ describe("CLI entrypoints", () => {
     }
   });
 
+  it("preserves an existing zero-byte env file when setup has no secrets", async () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "mscs-cli-empty-env-"));
+    writeFileSync(path.join(directory, ".env"), "", "utf8");
+    const prompt = new ScriptedPromptIo([
+      "openai", "no", "transcribe-model",
+      "openai", "no", "vision-model",
+      "openai", "no", "summary-model",
+      "no", "no", "no", "no", "no",
+    ]);
+    try {
+      await runCli(["setup"], captureIo().io, {
+        cwd: directory,
+        promptIo: prompt,
+        setupProbes: {
+          async discoverModels() { return []; },
+          async probeModel() { return { ok: true }; },
+        },
+      });
+      expect(readFileSync(path.join(directory, ".env"))).toHaveLength(0);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("rejects non-finite and non-positive MSCS_TIMEOUT_MS without echoing environment secrets", async () => {
     for (const invalid of ["NaN", "Infinity", "0", "-1"]) {
       const capture = captureIo();

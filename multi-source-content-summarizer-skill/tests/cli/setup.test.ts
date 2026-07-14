@@ -158,6 +158,24 @@ describe("runSetup", () => {
     io.close();
   });
 
+  it("explicitly enables readline terminal mode for real TTY secret input", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let terminal: boolean | undefined;
+    const io = new ReadlinePromptIo(input, output, {
+      isTty: true,
+      createInterface(options) {
+        terminal = options.terminal;
+        return { async question() { return "hidden"; }, close() {} };
+      },
+    });
+
+    await io.askSecret("Secret", new AbortController().signal);
+
+    expect(terminal).toBe(true);
+    io.close();
+  });
+
   it("aborts hidden secret input", async () => {
     const controller = new AbortController();
     const io = new ReadlinePromptIo(new PassThrough(), new PassThrough(), {

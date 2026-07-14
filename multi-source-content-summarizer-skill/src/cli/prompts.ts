@@ -73,7 +73,7 @@ type QuestionInterface = Pick<Interface, "question" | "close">;
 
 export interface ReadlinePromptDependencies {
   isTty?: boolean;
-  createInterface?: (options: { input: Readable; output: Writable }) => QuestionInterface;
+  createInterface?: (options: { input: Readable; output: Writable; terminal: boolean }) => QuestionInterface;
 }
 
 class MaskingWritable extends Writable {
@@ -106,7 +106,11 @@ export class ReadlinePromptIo implements PromptIo {
     this.#output = output;
     this.#maskedOutput = new MaskingWritable(output);
     this.#isTty = dependencies.isTty ?? Boolean((input as Readable & { isTTY?: boolean }).isTTY);
-    this.#readline = (dependencies.createInterface ?? createInterface)({ input, output: this.#maskedOutput });
+    this.#readline = (dependencies.createInterface ?? createInterface)({
+      input,
+      output: this.#maskedOutput,
+      terminal: this.#isTty,
+    });
   }
 
   ask(question: string, signal: AbortSignal): Promise<string> {
