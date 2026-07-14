@@ -12,9 +12,10 @@ const pathFieldsSchema = z.object({
 type Environment = Readonly<Record<string, string | undefined>>;
 
 function comparablePath(value: string): { value: string; api: typeof path.win32 | typeof path } {
-  const isWindowsPath = /^[a-zA-Z]:[\\/]/.test(value);
+  const isWindowsPath = /^(?:\\\\\?\\)?[a-zA-Z]:[\\/]/.test(value);
   const api = isWindowsPath ? path.win32 : path;
-  const resolved = isWindowsPath ? api.resolve(value) : path.resolve(value);
+  const withoutExtendedPrefix = isWindowsPath ? value.replace(/^\\\\\?\\/, "") : value;
+  const resolved = isWindowsPath ? api.resolve(withoutExtendedPrefix) : path.resolve(value);
   return { value: isWindowsPath ? resolved.toLowerCase() : resolved, api };
 }
 
@@ -33,8 +34,9 @@ function assertSeparateRoots(cacheRoot: string, vaultPath: string): void {
 }
 
 function readSecrets(environment: Environment): Readonly<AppSecrets> {
+  const aiApiKey = environment.AI_API_KEY || environment.OPENAI_API_KEY;
   return Object.freeze({
-    ...(environment.OPENAI_API_KEY ? { openaiApiKey: environment.OPENAI_API_KEY } : {}),
+    ...(aiApiKey ? { aiApiKey } : {}),
   });
 }
 
@@ -47,6 +49,14 @@ export function parseConfig(input: unknown, environment: Environment = process.e
     ...parsed,
     cacheRoot: path.resolve(parsed.cacheRoot),
     obsidian: { vaultPath: path.resolve(parsed.obsidian.vaultPath) },
+    ai: Object.freeze({
+      ...(parsed.ai?.provider ? { provider: parsed.ai.provider } : {}),
+      ...(parsed.ai?.baseUrl ? { baseUrl: parsed.ai.baseUrl } : {}),
+      ...(environment.AI_PROVIDER ? { provider: environment.AI_PROVIDER } : {}),
+      ...(environment.OPENAI_COMPATIBLE_BASE_URL
+        ? { baseUrl: environment.OPENAI_COMPATIBLE_BASE_URL }
+        : {}),
+    }),
   } as AppConfig;
 
   Object.defineProperty(config, "secrets", {
