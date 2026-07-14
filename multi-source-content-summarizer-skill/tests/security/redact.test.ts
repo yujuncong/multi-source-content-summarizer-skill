@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { AppError } from "../../src/domain/errors.js";
 import { redactSecrets } from "../../src/security/redact.js";
 
 describe("redactSecrets", () => {
@@ -61,17 +62,56 @@ describe("redactSecrets", () => {
     expect((Object.prototype as { polluted?: boolean }).polluted).toBeUndefined();
   });
 
-  it("preserves non-plain objects instead of converting them to empty records", () => {
+  it("uses safe representations for Date, Map, Set, and custom instances", () => {
     const createdAt = new Date("2026-07-15T00:00:00Z");
-    const error = new Error("source failure");
+    Object.defineProperty(createdAt, "AI_API_KEY", { value: "date-secret", enumerable: false });
     const map = new Map([["apiKey", "source data"]]);
     const set = new Set(["source data"]);
+    class CustomValue {
+      readonly aiApiKey = "custom-secret";
+    }
+    const custom = new CustomValue();
 
-    const result = redactSecrets({ createdAt, error, map, set });
+    const result = redactSecrets({ createdAt, map, set, custom });
 
-    expect(result.createdAt).toBe(createdAt);
-    expect(result.error).toBe(error);
-    expect(result.map).toBe(map);
-    expect(result.set).toBe(set);
+    expect(result.createdAt).toBe("2026-07-15T00:00:00.000Z");
+    expect(result.map).toEqual({ type: "Map" });
+    expect(result.set).toEqual({ type: "Set" });
+    expect(result.custom).toEqual({ type: "UnsupportedObject" });
+    expect(JSON.stringify(result)).not.toMatch(/date-secret|custom-secret/);
+    expect(custom.aiApiKey).toBe("custom-secret");
+  });
+
+  it("sanitizes Error and AppError without cause, stack, or secret own fields", () => {
+    const cause = new Error("cause-secret");
+    const error = new Error("unsafe-secret-message", { cause });
+    Object.defineProperty(error, "AI_API_KEY", { value: "error-secret", enumerable: false });
+    const appError = new AppError({
+      code: "SOURCE_FAILED",
+      retryable: false,
+      publicMessage: "Safe public message",
+      cause,
+    });
+    Object.defineProperty(appError, "aiApiKey", { value: "app-error-secret", enumerable: true });
+
+    const result = redactSecrets({ error, appError });
+    const serialized = JSON.stringify(result);
+
+    expect(Object.getPrototypeOf(result.error)).toBeNull();
+    expect(result.error).toMatchObject({ name: "Error", message: "[ERROR]", AI_API_KEY: "[REDACTED]" });
+    expect(result.appError).toMatchObject({
+      name: "AppError",
+      message: "[ERROR]",
+      code: "SOURCE_FAILED",
+      retryable: false,
+      publicMessage: "Safe public message",
+      aiApiKey: "[REDACTED]",
+    });
+    expect(result.error).not.toHaveProperty("cause");
+    expect(result.error).not.toHaveProperty("stack");
+    expect(result.appError).not.toHaveProperty("cause");
+    expect(serialized).not.toMatch(/cause-secret|unsafe-secret-message|error-secret|app-error-secret/);
+    expect(error.cause).toBe(cause);
+    expect(appError.cause).toBe(cause);
   });
 });

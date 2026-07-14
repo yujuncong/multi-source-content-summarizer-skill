@@ -98,7 +98,7 @@ describe("loadConfig", () => {
     );
 
     const config = loadConfig(configPath, {
-      AI_PROVIDER: "openai-compatible",
+      AI_PROVIDER: "  openai-compatible  ",
       AI_API_KEY: "neutral-secret",
       OPENAI_COMPATIBLE_BASE_URL: "https://models.example.test/v1",
     });
@@ -126,5 +126,26 @@ describe("loadConfig", () => {
     const config = parseConfig(validConfig, { OPENAI_API_KEY: "legacy-secret" });
 
     expect(config.secrets.aiApiKey).toBe("legacy-secret");
+  });
+
+  it("rejects an empty AI_PROVIDER after trimming", () => {
+    expect(() => parseConfig(validConfig, { AI_PROVIDER: "   " })).toThrow(/provider/i);
+  });
+
+  it("rejects an unsupported AI_PROVIDER", () => {
+    expect(() => parseConfig(validConfig, { AI_PROVIDER: "other-provider" })).toThrow(/provider/i);
+  });
+
+  it("rejects an invalid OPENAI_COMPATIBLE_BASE_URL", () => {
+    expect(() =>
+      parseConfig(validConfig, {
+        AI_PROVIDER: "openai-compatible",
+        OPENAI_COMPATIBLE_BASE_URL: "not a url",
+      }),
+    ).toThrow(/url/i);
+  });
+
+  it("requires a base URL for the openai-compatible provider", () => {
+    expect(() => parseConfig(validConfig, { AI_PROVIDER: "openai-compatible" })).toThrow(/baseUrl/i);
   });
 });
