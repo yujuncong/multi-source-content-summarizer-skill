@@ -1,4 +1,5 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { chmod, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { parse as parseEnv } from "dotenv";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
@@ -31,7 +32,7 @@ const usage = "Usage: mscs <command>\nCommands: setup, doctor [--json], mcp, wor
 
 function secretEnvironmentName(key: string): string {
   const names: Record<string, string> = {
-    baiduClientSecret: "BAIDU_CLIENT_SECRET",
+    baiduAccessToken: "BAIDU_ACCESS_TOKEN",
     xUserAccessToken: "X_USER_ACCESS_TOKEN",
     bilibiliCookie: "BILIBILI_COOKIE",
     feishuAppSecret: "FEISHU_APP_SECRET",
@@ -39,14 +40,73 @@ function secretEnvironmentName(key: string): string {
   return names[key] ?? key.replace(/([a-z])([A-Z])/g, "$1_$2").toUpperCase();
 }
 
+async function readOptional(filePath: string): Promise<string | undefined> {
+  try {
+    return await readFile(filePath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+async function atomicWriteWithBackup(filePath: string, content: string, mode?: number): Promise<void> {
+  const nonce = randomUUID();
+  const temporaryPath = `${filePath}.tmp-${nonce}`;
+  const backupPath = `${filePath}.bak-${nonce}`;
+  let backedUp = false;
+  let installed = false;
+  await writeFile(temporaryPath, content, { encoding: "utf8", flag: "wx", ...(mode ? { mode } : {}) });
+  if (mode) await chmod(temporaryPath, mode);
+  try {
+    try {
+      await rename(filePath, backupPath);
+      backedUp = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    await rename(temporaryPath, filePath);
+    installed = true;
+    if (mode) await chmod(filePath, mode);
+  } catch (error) {
+    await unlink(temporaryPath).catch(() => undefined);
+    if (installed) await unlink(filePath).catch(() => undefined);
+    if (backedUp) await rename(backupPath, filePath).catch(() => undefined);
+    throw error;
+  }
+}
+
+function mergeEnvironment(existing: string | undefined, secrets: Readonly<Record<string, string>>): string {
+  const managedNames = new Set(["BAIDU_ACCESS_TOKEN", "X_USER_ACCESS_TOKEN", "BILIBILI_COOKIE", "FEISHU_APP_SECRET"]);
+  const replacements = new Map(Object.entries(secrets).map(([key, value]) => [secretEnvironmentName(key), value]));
+  if (existing === undefined && replacements.size === 0) return "";
+  const emitted = new Set<string>();
+  const lines = (existing ?? "").split(/\r?\n/).flatMap((line) => {
+    const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line);
+    if (!match || !managedNames.has(match[1]!)) return [line];
+    const name = match[1]!;
+    const replacement = replacements.get(name);
+    if (replacement === undefined || emitted.has(name)) return [];
+    emitted.add(name);
+    return [`${name}=${JSON.stringify(replacement)}`];
+  });
+  for (const [name, value] of replacements) {
+    if (!emitted.has(name)) lines.push(`${name}=${JSON.stringify(value)}`);
+  }
+  return `${lines.filter((line, index, all) => line !== "" || index < all.length - 1).join("\n").replace(/\n*$/, "")}\n`;
+}
+
 export async function writeSetupFiles(result: SetupResult, cwd: string): Promise<void> {
   const configPath = path.join(cwd, "mscs.config.yaml");
   const envPath = path.join(cwd, ".env");
-  await writeFile(configPath, stringifyYaml({ models: result.models, connectors: result.connectors }), "utf8");
-  const envText = Object.entries(result.secrets)
-    .map(([key, value]) => `${secretEnvironmentName(key)}=${JSON.stringify(value)}`)
-    .join("\n");
-  await writeFile(envPath, envText ? `${envText}\n` : "", { encoding: "utf8", mode: 0o600 });
+  const existingConfig = await readOptional(configPath);
+  const parsedExisting = existingConfig ? parseYaml(existingConfig) : undefined;
+  const preserved = parsedExisting !== null && typeof parsedExisting === "object" && !Array.isArray(parsedExisting)
+    ? parsedExisting as Record<string, unknown>
+    : {};
+  const configText = stringifyYaml({ ...preserved, models: result.models, connectors: result.connectors });
+  const envText = mergeEnvironment(await readOptional(envPath), result.secrets);
+  await atomicWriteWithBackup(configPath, configText);
+  await atomicWriteWithBackup(envPath, envText, 0o600);
 }
 
 function modelBaseUrl(selection: ModelSelection): string {
@@ -127,6 +187,9 @@ async function loadDoctorConfig(cwd: string, environment: Readonly<Record<string
     enumerable: false,
     value: Object.freeze({
       aiApiKey: env.AI_API_KEY ?? env.OPENAI_API_KEY,
+      transcriptionApiKey: env.TRANSCRIPTION_API_KEY,
+      visionApiKey: env.VISION_API_KEY,
+      summaryApiKey: env.SUMMARY_API_KEY,
       baiduAccessToken: env.BAIDU_ACCESS_TOKEN,
       xUserAccessToken: env.X_USER_ACCESS_TOKEN,
       bilibiliCookie: env.BILIBILI_COOKIE,
@@ -144,7 +207,8 @@ export async function runCli(
   const [command, ...extraArgs] = args;
   const cwd = dependencies.cwd ?? process.cwd();
   const environment = dependencies.environment ?? process.env;
-  const timeoutMs = dependencies.timeoutMs ?? Number(environment.MSCS_TIMEOUT_MS ?? 10_000);
+  const timeoutMs = dependencies.timeoutMs
+    ?? (environment.MSCS_TIMEOUT_MS === undefined ? 10_000 : Number(environment.MSCS_TIMEOUT_MS));
 
   if (command === "--version" || command === "-v") {
     io.writeOutput(buildInfo().version);
@@ -160,6 +224,10 @@ export async function runCli(
   }
   if (!commands.has(command)) {
     io.writeError(`Unknown command "${command}".\n${usage}`);
+    return 1;
+  }
+  if ((command === "setup" || command === "doctor") && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+    io.writeError("MSCS_TIMEOUT_MS must be a finite positive number.");
     return 1;
   }
   if (command === "setup") {

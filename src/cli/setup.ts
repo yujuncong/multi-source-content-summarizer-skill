@@ -27,7 +27,7 @@ export interface SetupProbes {
 export interface SetupResult {
   models: Record<ModelCapability, ModelSelection>;
   connectors: {
-    baidu: { enabled: boolean; clientId?: string; redirectUri?: string };
+    baidu: { enabled: boolean; authMode?: "oauth2-access-token" };
     x: { enabled: boolean; authMode?: "oauth2-pkce-user" };
     bilibili: { enabled: boolean; authMode?: "cookie" };
     obsidian: { enabled: boolean; vaultPath?: string };
@@ -96,18 +96,15 @@ export async function runSetup(
   const secrets: Record<string, string> = {};
 
   const baiduEnabled = await askYesNo(io, "Enable Baidu OAuth connector?", options);
+  if (baiduEnabled) {
+    secrets.baiduAccessToken = await askRequired(
+      io,
+      "Baidu OAuth access token from the completed authorization-code flow (stored in environment only)",
+      options,
+    );
+  }
   const baidu = baiduEnabled
-    ? {
-        enabled: true,
-        clientId: await askRequired(io, "Baidu OAuth client ID", options),
-        redirectUri: await (async () => {
-          secrets.baiduClientSecret = await askRequired(
-            io,
-            "Baidu client secret (stored in environment only)", options,
-          );
-          return askRequired(io, "Baidu OAuth redirect URI", options);
-        })(),
-      }
+    ? { enabled: true, authMode: "oauth2-access-token" as const }
     : { enabled: false };
 
   const xEnabled = await askYesNo(io, "Enable X OAuth 2.0 PKCE user-context read-only connector?", options);
