@@ -64,7 +64,7 @@ describe("runSetup", () => {
       "openai", "no", "transcribe-model",
       "openai", "no", "vision-model",
       "openai", "no", "summary-model",
-      "yes", "baidu-client", "baidu-secret", "https://localhost/callback",
+      "yes", "baidu-access-token",
       "yes", "x-read-token",
       "yes", "bili-cookie",
       "yes", "C:/notes/vault",
@@ -74,10 +74,12 @@ describe("runSetup", () => {
     const result = await runSetup(io, fakeProbes());
 
     io.assertExhausted();
-    expect(io.questions.join("\n")).toMatch(/Baidu client secret.*environment/i);
+    expect(io.questions.join("\n")).toMatch(/Baidu OAuth access token.*environment/i);
     expect(io.questions.join("\n")).toMatch(/X OAuth 2\.0 PKCE user access token.*environment/i);
     expect(result.connectors.x).toEqual({ enabled: true, authMode: "oauth2-pkce-user" });
-    expect(JSON.stringify(result)).not.toMatch(/baidu-secret|x-read-token|bili-cookie|feishu-secret/);
+    expect(result.connectors.baidu).toEqual({ enabled: true, authMode: "oauth2-access-token" });
+    expect(result.secrets.baiduAccessToken).toBe("baidu-access-token");
+    expect(JSON.stringify(result)).not.toMatch(/baidu-access-token|x-read-token|bili-cookie|feishu-secret/);
   });
 
   it("rejects base URLs containing credentials, query parameters, or fragments", async () => {

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -135,13 +135,53 @@ describe("runDoctor", () => {
       .resolves.toMatchObject({ ok: false, verified: false });
   });
 
+  it("uses a separate API key for each model capability", async () => {
+    const calls: Array<{ url: string; authorization?: string }> = [];
+    const system = createSystemDoctorProbes({
+      async fetch(input, init) {
+        calls.push({
+          url: String(input),
+          authorization: (init?.headers as Record<string, string> | undefined)?.Authorization,
+        });
+        return Response.json({ data: [{ id: "transcribe" }, { id: "vision" }, { id: "summary" }] });
+      },
+    });
+    const probes: DoctorProbes = {
+      ...system,
+      async binary() { return { ok: true, verified: true }; },
+      async api() { return { ok: true, verified: true }; },
+      async feishuAppBot() { return { ok: true, verified: true }; },
+      async vault() { return { ok: true, verified: true }; },
+    };
+    const config: DoctorConfig = {
+      models: {
+        transcription: { provider: "openai-compatible", baseUrl: "https://transcribe.test/v1", model: "transcribe" },
+        vision: { provider: "openai-compatible", baseUrl: "https://vision.test/v1", model: "vision" },
+        summary: { provider: "openai-compatible", baseUrl: "https://summary.test/v1", model: "summary" },
+      },
+      secrets: {
+        transcriptionApiKey: "transcription-key",
+        visionApiKey: "vision-key",
+        summaryApiKey: "summary-key",
+      },
+    };
+
+    await runDoctor(config, probes);
+
+    expect(calls).toEqual([
+      { url: "https://transcribe.test/v1/models", authorization: "Bearer transcription-key" },
+      { url: "https://vision.test/v1/models", authorization: "Bearer vision-key" },
+      { url: "https://summary.test/v1/models", authorization: "Bearer summary-key" },
+    ]);
+  });
+
   it("exchanges Feishu app credentials for a tenant token before reading bot info", async () => {
     const calls: Array<[string, RequestInit | undefined]> = [];
     const probes = createSystemDoctorProbes({
       async fetch(input, init) {
         calls.push([String(input), init]);
-        if (calls.length === 1) return Response.json({ tenant_access_token: "temporary-token" });
-        return Response.json({ bot: { app_name: "test" } });
+        if (calls.length === 1) return Response.json({ code: 0, tenant_access_token: "temporary-token" });
+        return Response.json({ code: 0, bot: { app_name: "test" } });
       },
     });
 
@@ -150,6 +190,33 @@ describe("runDoctor", () => {
     expect(calls[0]?.[1]).toMatchObject({ method: "POST", body: JSON.stringify({ app_id: "app-id", app_secret: "app-secret" }) });
     expect(calls[1]?.[0]).toContain("/bot/v3/info/");
     expect(calls[1]?.[1]).toMatchObject({ method: "GET", headers: { Authorization: "Bearer temporary-token" } });
+  });
+
+  it("rejects Feishu HTTP 200 responses with business errors or invalid bot data", async () => {
+    const businessError = createSystemDoctorProbes({
+      async fetch() { return Response.json({ code: 999, tenant_access_token: "must-ignore" }); },
+    });
+    await expect(businessError.feishuAppBot("app", "secret")).resolves.toMatchObject({ ok: false });
+
+    let call = 0;
+    const invalidBot = createSystemDoctorProbes({
+      async fetch() {
+        call++;
+        return call === 1
+          ? Response.json({ code: 0, tenant_access_token: "temporary" })
+          : Response.json({ code: 0, bot: {} });
+      },
+    });
+    await expect(invalidBot.feishuAppBot("app", "secret")).resolves.toMatchObject({ ok: false });
+  });
+
+  it("rejects a Baidu HTTP 200 business error envelope", async () => {
+    const probes = createSystemDoctorProbes({
+      async fetch() { return Response.json({ error_code: 110, error_msg: "Access token invalid" }); },
+    });
+
+    await expect(probes.api({ service: "baidu", url: "https://openapi.baidu.com/read", method: "GET" }))
+      .resolves.toMatchObject({ ok: false });
   });
 
   it("applies independent timeouts to execFile and fetch", async () => {
@@ -188,18 +255,21 @@ describe("runDoctor", () => {
     expect(readdirSync(health)).toEqual([]);
   });
 
-  it("rejects a health directory symlink", async () => {
+  it("rejects a health directory symlink or junction through a portable lstat simulation", async () => {
     const vault = mkdtempSync(path.join(tmpdir(), "mscs-vault-"));
-    const outside = mkdtempSync(path.join(tmpdir(), "mscs-outside-"));
-    temporaryDirectories.push(vault, outside);
-    try {
-      symlinkSync(outside, path.join(vault, ".mscs-health"), "junction");
-    } catch {
-      return;
-    }
+    temporaryDirectories.push(vault);
+    const probes = createSystemDoctorProbes({
+      fs: {
+        async lstat() {
+          return {
+            isSymbolicLink: () => true,
+            isDirectory: () => true,
+          } as Awaited<ReturnType<typeof import("node:fs/promises").lstat>>;
+        },
+      },
+    });
 
-    expect(await createSystemDoctorProbes().vault(vault, ".mscs-health")).toMatchObject({ ok: false });
-    expect(readdirSync(outside)).toEqual([]);
+    expect(await probes.vault(vault, ".mscs-health")).toMatchObject({ ok: false });
   });
 
   it("marks the vault probe failed when canary cleanup fails", async () => {

@@ -1,6 +1,6 @@
 # Setup and least-privilege protocol guide
 
-Run `mscs setup`, which writes non-secret settings to `mscs.config.yaml` and secrets to the gitignored `.env`, then run `mscs doctor` or `mscs doctor --json` before processing sources. Enable only the connectors needed for the intended workflow. Disabled connectors do not require credentials and do not make the doctor fail as a whole.
+Run `mscs setup`, which writes non-secret settings to `mscs.config.yaml` and secrets to the gitignored `.env`, then run `mscs doctor` or `mscs doctor --json` before processing sources. Existing files are backed up before atomic replacement, unknown YAML settings and environment variables are preserved, and `.env` is restricted to the current account where the operating system supports POSIX-style modes. Enable only the connectors needed for the intended workflow. Disabled connectors do not require credentials and do not make the doctor fail as a whole.
 
 Secrets belong in environment variables or an operating-system secret store. Do not put API keys, client secrets, access or refresh tokens, cookies, signed URLs, or authorization headers in YAML, Markdown, logs, command history, screenshots, or support reports. The examples below deliberately contain no credential values.
 
@@ -12,11 +12,13 @@ Doctor parses the provider's `/models` response and fails a capability when its 
 
 For OpenAI, create a project and key only through the [OpenAI API key page](https://platform.openai.com/api-keys) and follow the [official API quickstart](https://platform.openai.com/docs/quickstart). Requests use HTTPS with an `Authorization: Bearer` header. Restrict the key to the project and endpoints required by the selected capabilities. For an OpenAI-compatible provider, use that provider's official console and documentation and verify its TLS base URL; compatibility must not be assumed from an unaffiliated proxy.
 
+Different capabilities may use different providers and credentials. Set `TRANSCRIPTION_API_KEY`, `VISION_API_KEY`, and `SUMMARY_API_KEY` independently. `AI_API_KEY` (or the legacy `OPENAI_API_KEY`) is only a common fallback for capabilities without a dedicated key.
+
 ## Baidu OAuth 2.0
 
-Register an application through the [Baidu Developer Center](https://developer.baidu.com/). Use the OAuth 2.0 authorization-code flow with an exact registered HTTPS redirect URI. Request only the read scopes required by the enabled Baidu source, keep the client secret out of config files, and store refresh tokens as secrets. Do not use password collection, copied browser sessions, or undocumented endpoints.
+Register an application through the [Baidu Developer Center](https://developer.baidu.com/). Complete Baidu's OAuth 2.0 authorization-code flow through the official application outside this CLI, using an exact registered HTTPS redirect URI and only the read scopes required by the source. Version 1 setup then accepts the resulting access token through the secret prompt and stores it as `BAIDU_ACCESS_TOKEN`; YAML records `oauth2-access-token` mode. Renew an expired token through the same official OAuth application flow. Do not enter a client secret, authorization code, or refresh token into the access-token prompt, and do not use password collection, copied browser sessions, or undocumented endpoints.
 
-The doctor uses only an authenticated read-only identity request. It does not authorize the application, exchange authorization codes, or mutate account data.
+Doctor uses that exact `BAIDU_ACCESS_TOKEN` for an authenticated read-only identity request and rejects HTTP 200 responses that contain Baidu's business-error envelope. It does not authorize the application, exchange authorization codes, or mutate account data.
 
 ## X API
 
@@ -32,7 +34,7 @@ A future version may add an explicit `lark-cli` user mode for actions performed 
 
 Follow Feishu's [API permission guide](https://open.feishu.cn/document/server-docs/application-scope/introduction) and select only the exact document/drive scopes shown on the API operations used by the workflow. Restrict the app's data-access range as described in [Configure app data permissions](https://open.feishu.cn/document/home/introduction-to-scope-and-authorization/configure-app-data-permissions). Do not grant broad contact, mail, task, or organization access unless a separately enabled feature requires it.
 
-After the required token exchange, doctor checks basic app/bot availability with a read-only `GET`. It does not create documents, send messages, or alter permissions.
+After the required token exchange, doctor checks basic app/bot availability with a read-only `GET`. Both HTTP status and Feishu's business `code === 0` are required, and the returned bot must contain a valid identity. Doctor does not create documents, send messages, or alter permissions.
 
 ## Obsidian filesystem access
 

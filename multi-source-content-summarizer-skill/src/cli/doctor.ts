@@ -130,7 +130,13 @@ export function createSystemDoctorProbes(dependencies: SystemProbeDependencies =
           { method: request.method, headers: request.headers },
           parentSignal,
         );
-        return { ok: response.ok, verified: response.ok };
+        if (!response.ok) return { ok: false, verified: false };
+        if (request.service === "baidu") {
+          const body = (await response.json()) as { error_code?: unknown; error?: unknown };
+          const businessOk = body.error_code === undefined && body.error === undefined;
+          return { ok: businessOk, verified: businessOk };
+        }
+        return { ok: true, verified: true };
       } catch {
         return { ok: false, verified: false };
       }
@@ -147,8 +153,10 @@ export function createSystemDoctorProbes(dependencies: SystemProbeDependencies =
           parentSignal,
         );
         if (!tokenResponse.ok) return { ok: false, verified: false };
-        const tokenBody = (await tokenResponse.json()) as { tenant_access_token?: unknown };
-        if (typeof tokenBody.tenant_access_token !== "string") return { ok: false, verified: false };
+        const tokenBody = (await tokenResponse.json()) as { code?: unknown; tenant_access_token?: unknown };
+        if (tokenBody.code !== 0 || typeof tokenBody.tenant_access_token !== "string" || !tokenBody.tenant_access_token) {
+          return { ok: false, verified: false };
+        }
         const botResponse = await fetchOnce(
           "https://open.feishu.cn/open-apis/bot/v3/info/",
           {
@@ -157,7 +165,17 @@ export function createSystemDoctorProbes(dependencies: SystemProbeDependencies =
           },
           parentSignal,
         );
-        return { ok: botResponse.ok, verified: botResponse.ok };
+        if (!botResponse.ok) return { ok: false, verified: false };
+        const botBody = (await botResponse.json()) as {
+          code?: unknown;
+          bot?: { app_name?: unknown; open_id?: unknown };
+        };
+        const validBot = botBody.code === 0
+          && botBody.bot !== null
+          && typeof botBody.bot === "object"
+          && ((typeof botBody.bot.app_name === "string" && botBody.bot.app_name.length > 0)
+            || (typeof botBody.bot.open_id === "string" && botBody.bot.open_id.length > 0));
+        return { ok: validBot, verified: validBot };
       } catch {
         return { ok: false, verified: false };
       }
@@ -283,7 +301,8 @@ export async function runDoctor(
   const entries: Array<Promise<CapabilityEntry>> = [];
   for (const capability of ["transcription", "vision", "summary"] as const) {
     const selection = normalizeModel(config, capability);
-    entries.push(safeEntry(`model:${capability}`, true, (signal) => probes.model(selection, capability, { bearerToken: config.secrets?.aiApiKey }, signal), REMEDIATION.openai, timeoutMs));
+    const capabilityKey = config.secrets?.[`${capability}ApiKey`] ?? config.secrets?.aiApiKey;
+    entries.push(safeEntry(`model:${capability}`, true, (signal) => probes.model(selection, capability, { bearerToken: capabilityKey }, signal), REMEDIATION.openai, timeoutMs));
   }
   for (const binary of ["ffmpeg", "ffprobe", "yt-dlp", "tesseract"] as const) {
     entries.push(safeEntry(`binary:${binary}`, true, (signal) => probes.binary(binary, ["--version"], { shell: false }, signal), REMEDIATION.binaries, timeoutMs));
