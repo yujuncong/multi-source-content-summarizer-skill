@@ -1,4 +1,4 @@
 interface:
   display_name: "多来源内容总结"
   short_description: "总结网盘、视频、帖子和网页并写入 Obsidian"
-  default_prompt: "总结我指定的来源，保留时间戳和关键截图，并写入 Obsidian。"
+  default_prompt: "使用 $multi-source-content-summarizer 总结我指定的来源，保留时间戳和关键截图，并写入 Obsidian。"
