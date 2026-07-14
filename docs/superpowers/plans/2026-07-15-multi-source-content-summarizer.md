@@ -4,7 +4,7 @@
 
 **Goal:** Build an installable Codex Skill and local MCP server that summarizes authorized content from Baidu Netdisk, Bilibili, X, and public web pages into an interconnected Obsidian vault, preserves cited key screenshots, cleans temporary media, and sends the previous day's Feishu digest at 10:00 Asia/Shanghai.
 
-**Architecture:** Create a TypeScript monorepo in `multi-source-content-summarizer-skill/`. A local stdio MCP server submits durable SQLite jobs to a worker; source, AI, output, and notification adapters communicate through typed interfaces. The installer configures capabilities independently, while the worker uses atomic Obsidian publishing and cache-root-constrained cleanup.
+**Architecture:** Create a TypeScript project in `multi-source-content-summarizer-skill/`. A local stdio MCP server submits durable SQLite jobs to a worker; source, AI, output, and notification adapters communicate through typed interfaces. The installer configures capabilities independently, while the worker uses atomic Obsidian publishing and cache-root-constrained cleanup.
 
 **Tech Stack:** Node.js 22 LTS, TypeScript 5.9, npm workspaces, MCP TypeScript SDK v1, Zod, OpenAI Node SDK, better-sqlite3, FFmpeg/FFprobe, yt-dlp, Sharp, Tesseract.js, JSDOM/Readability, node-cron, Vitest.
 
@@ -526,9 +526,9 @@ git status --short
 
 Expected: validation/build/tests exit 0; doctor may mark unconfigured external services disabled but must exit 0; only intended project files are changed.
 
-- [ ] **Step 4: Create a dedicated repository and publish**
+- [ ] **Step 4: Create a project-only release branch and publish**
 
-Before publishing, confirm public versus private visibility. Initialize Git inside `multi-source-content-summarizer-skill`, set the connected GitHub profile as the repository-local author, commit all verified files, create `xbackhome/multi-source-content-summarizer-skill`, add `origin`, and push `main`. Never include the parent workspace's unrelated `.agents`, `plugins`, or `node_modules`.
+Before publishing, confirm public versus private visibility. Commit all verified files on the feature branch, use `git subtree split --prefix multi-source-content-summarizer-skill -b release/multi-source-content-summarizer` to create a project-only history, create `xbackhome/multi-source-content-summarizer-skill`, and push the release branch as remote `main`. Never include the parent workspace's unrelated `.agents`, `plugins`, `node_modules`, or planning files outside the project prefix.
 
 - [ ] **Step 5: Verify the remote release**
 
@@ -540,5 +540,5 @@ Check the default branch, CI status, repository file tree, absence of `.env`/dat
 
 - Spec coverage: installer/model selection, four sources, Baidu AI-note fallback, media evidence, Obsidian graph, safe cleanup, MCP tools, next-day Feishu digest, and GitHub publication each map to an explicit task.
 - Type consistency: source, transcript, frame, summary, card, receipt, state, and capability types are defined before consumers.
-- Release isolation: the publish step uses the dedicated subdirectory and excludes unrelated parent-workspace files.
+- Release isolation: the publish step uses a subtree-split release branch so only the dedicated project directory reaches GitHub.
 - Current upstream choices: MCP TypeScript SDK v1 is pinned for production stability; model IDs are discovered and capability-probed instead of fixed to a single changing model.
