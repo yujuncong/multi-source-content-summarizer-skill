@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -29,7 +29,7 @@ function configWithSecret(secret: string): DoctorConfig {
       x: { enabled: true, authMode: "bearer" },
       baidu: { enabled: false },
     },
-    secrets: { xBearerToken: secret },
+    secrets: { xUserAccessToken: secret },
   };
 }
 
@@ -39,10 +39,13 @@ function fakeProbes(): DoctorProbes {
       return { ok: binary !== "yt-dlp", message: `${binary}:${args.join(" ")}:${String(options.shell)}` };
     },
     async model(_selection, capability) {
-      return { ok: capability !== "vision", message: "probe detail" };
+      return { ok: capability !== "vision", verified: capability === "transcription", message: "probe detail" };
     },
     async api(request) {
       return { ok: request.service === "x", message: "sk-visible" };
+    },
+    async feishuAppBot() {
+      return { ok: true, verified: true };
     },
     async vault() {
       return { ok: true };
@@ -78,7 +81,10 @@ describe("runDoctor", () => {
 
     await probes.binary("ffmpeg", ["--version"], { shell: false });
 
-    expect(calls).toEqual([["ffmpeg", ["--version"], { shell: false }]]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.[0]).toBe("ffmpeg");
+    expect(calls[0]?.[1]).toEqual(["--version"]);
+    expect(calls[0]?.[2]).toMatchObject({ shell: false, signal: expect.any(AbortSignal) });
   });
 
   it("uses an authenticated read-only request for the default model probe without reporting the key", async () => {
@@ -86,13 +92,14 @@ describe("runDoctor", () => {
     const systemProbes = createSystemDoctorProbes({
       async fetch(input, init) {
         calls.push([String(input), init]);
-        return new Response(null, { status: 200 });
+        return Response.json({ data: [{ id: "whisper-1" }, { id: "gpt-4.1-mini" }, { id: "gpt-4.1" }] });
       },
     });
     const probes: DoctorProbes = {
       ...systemProbes,
       async binary() { return { ok: true }; },
       async api() { return { ok: true }; },
+      async feishuAppBot() { return { ok: true, verified: true }; },
       async vault() { return { ok: true }; },
     };
     const config: DoctorConfig = {
@@ -102,11 +109,64 @@ describe("runDoctor", () => {
 
     const report = await runDoctor(config, probes);
 
-    expect(calls[0]).toEqual([
-      "https://api.openai.com/v1/models",
-      { method: "GET", headers: { Authorization: "Bearer model-secret" } },
-    ]);
+    expect(calls[0]?.[0]).toBe("https://api.openai.com/v1/models");
+    expect(calls[0]?.[1]).toMatchObject({
+      method: "GET",
+      redirect: "error",
+      headers: { Authorization: "Bearer model-secret" },
+      signal: expect.any(AbortSignal),
+    });
     expect(JSON.stringify(report)).not.toContain("model-secret");
+    expect(report.find((entry) => entry.capability === "model:transcription")).toMatchObject({
+      ok: true,
+      verified: false,
+      status: "warning",
+    });
+  });
+
+  it("fails a model capability when the selected model ID is absent", async () => {
+    const probes = createSystemDoctorProbes({
+      async fetch() {
+        return Response.json({ data: [{ id: "different-model" }] });
+      },
+    });
+
+    await expect(probes.model({ provider: "openai", model: "wanted-model" }, "summary"))
+      .resolves.toMatchObject({ ok: false, verified: false });
+  });
+
+  it("exchanges Feishu app credentials for a tenant token before reading bot info", async () => {
+    const calls: Array<[string, RequestInit | undefined]> = [];
+    const probes = createSystemDoctorProbes({
+      async fetch(input, init) {
+        calls.push([String(input), init]);
+        if (calls.length === 1) return Response.json({ tenant_access_token: "temporary-token" });
+        return Response.json({ bot: { app_name: "test" } });
+      },
+    });
+
+    await expect(probes.feishuAppBot("app-id", "app-secret")).resolves.toMatchObject({ ok: true });
+    expect(calls[0]?.[0]).toContain("tenant_access_token/internal");
+    expect(calls[0]?.[1]).toMatchObject({ method: "POST", body: JSON.stringify({ app_id: "app-id", app_secret: "app-secret" }) });
+    expect(calls[1]?.[0]).toContain("/bot/v3/info/");
+    expect(calls[1]?.[1]).toMatchObject({ method: "GET", headers: { Authorization: "Bearer temporary-token" } });
+  });
+
+  it("applies independent timeouts to execFile and fetch", async () => {
+    const probes = createSystemDoctorProbes({
+      timeoutMs: 5,
+      async execFile(_file, _args, options) {
+        await new Promise<void>((_resolve, reject) => options.signal?.addEventListener("abort", () => reject(options.signal?.reason)));
+        return {};
+      },
+      async fetch(_input, init) {
+        await new Promise<void>((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal?.reason)));
+        return new Response(null, { status: 200 });
+      },
+    });
+
+    await expect(probes.binary("ffmpeg", ["--version"], { shell: false })).resolves.toMatchObject({ ok: false });
+    await expect(probes.api({ service: "x", url: "https://api.x.com/2/users/me", method: "GET" })).resolves.toMatchObject({ ok: false });
   });
 
   it("creates and deletes only a canary inside the exact .mscs-health folder", async () => {
@@ -114,8 +174,57 @@ describe("runDoctor", () => {
     temporaryDirectories.push(vault);
     const probes = createSystemDoctorProbes();
 
-    expect(await probes.vault(vault, ".mscs-health")).toEqual({ ok: true });
-    expect(() => readFileSync(path.join(vault, ".mscs-health", "canary"))).toThrow();
-    expect(() => readFileSync(path.join(vault, ".mscs-health"))).toThrow();
+    expect(await probes.vault(vault, ".mscs-health")).toMatchObject({ ok: true });
+    expect(existsSync(path.join(vault, ".mscs-health"))).toBe(false);
+  });
+
+  it("preserves a pre-existing empty health folder while removing only its canary", async () => {
+    const vault = mkdtempSync(path.join(tmpdir(), "mscs-vault-"));
+    temporaryDirectories.push(vault);
+    const health = path.join(vault, ".mscs-health");
+    mkdirSync(health);
+
+    expect(await createSystemDoctorProbes().vault(vault, ".mscs-health")).toMatchObject({ ok: true });
+    expect(readdirSync(health)).toEqual([]);
+  });
+
+  it("rejects a health directory symlink", async () => {
+    const vault = mkdtempSync(path.join(tmpdir(), "mscs-vault-"));
+    const outside = mkdtempSync(path.join(tmpdir(), "mscs-outside-"));
+    temporaryDirectories.push(vault, outside);
+    try {
+      symlinkSync(outside, path.join(vault, ".mscs-health"), "junction");
+    } catch {
+      return;
+    }
+
+    expect(await createSystemDoctorProbes().vault(vault, ".mscs-health")).toMatchObject({ ok: false });
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
+  it("marks the vault probe failed when canary cleanup fails", async () => {
+    const vault = mkdtempSync(path.join(tmpdir(), "mscs-vault-"));
+    temporaryDirectories.push(vault);
+    const probes = createSystemDoctorProbes({
+      fs: {
+        async unlink() { throw new Error("cleanup failed"); },
+      },
+    });
+
+    expect(await probes.vault(vault, ".mscs-health")).toMatchObject({ ok: false });
+  });
+
+  it("times out a single hanging probe while retaining the rest of the matrix", async () => {
+    const probes = fakeProbes();
+    probes.model = async (_selection, capability, _authentication, signal) => {
+      if (capability !== "vision") return { ok: true, verified: true };
+      await new Promise<void>((_resolve, reject) => signal?.addEventListener("abort", () => reject(signal.reason)));
+      return { ok: true };
+    };
+
+    const report = await runDoctor(configWithSecret("safe"), probes, { timeoutMs: 5 });
+
+    expect(report.find((entry) => entry.capability === "model:vision")?.ok).toBe(false);
+    expect(report.find((entry) => entry.capability === "model:summary")?.ok).toBe(true);
   });
 });

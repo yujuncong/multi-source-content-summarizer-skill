@@ -2,4 +2,9 @@
 
 import { runCli } from "./cli-runtime.js";
 
-process.exitCode = runCli(process.argv.slice(2));
+try {
+  process.exitCode = await runCli(process.argv.slice(2));
+} catch {
+  console.error("Unexpected CLI failure.");
+  process.exitCode = 1;
+}

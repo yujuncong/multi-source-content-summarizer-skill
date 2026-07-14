@@ -1,12 +1,14 @@
 # Setup and least-privilege protocol guide
 
-Run the guided setup, then run the doctor before processing sources. Enable only the connectors needed for the intended workflow. Disabled connectors do not require credentials and do not make the doctor fail as a whole.
+Run `mscs setup`, which writes non-secret settings to `mscs.config.yaml` and secrets to the gitignored `.env`, then run `mscs doctor` or `mscs doctor --json` before processing sources. Enable only the connectors needed for the intended workflow. Disabled connectors do not require credentials and do not make the doctor fail as a whole.
 
 Secrets belong in environment variables or an operating-system secret store. Do not put API keys, client secrets, access or refresh tokens, cookies, signed URLs, or authorization headers in YAML, Markdown, logs, command history, screenshots, or support reports. The examples below deliberately contain no credential values.
 
 ## Model capabilities
 
-Configure transcription, vision, and summary independently. For each capability, select `openai` or `openai-compatible`, use an HTTPS base URL for a compatible provider, discover models when the provider supports listing, or enter a model ID manually. Setup performs a capability-specific probe; a model listed by a provider is not necessarily able to accept audio, images, or text generation.
+Configure transcription, vision, and summary independently. For each capability, select `openai` or `openai-compatible`, use an HTTPS base URL for a compatible provider, discover models when the provider supports listing, or enter a model ID manually. Base URLs may contain a normalized path but no user information, query, or fragment. Setup performs a capability-specific probe when credentials are already available; otherwise doctor performs the provider check later. A model listed by a provider is not necessarily able to accept audio, images, or text generation.
+
+Doctor parses the provider's `/models` response and fails a capability when its selected ID is absent. A successful listing proves only that the endpoint and model exist: unless a capability probe proves the modality, the result is a warning (`verified: false`), not a claim that audio, image, or generation behavior is available.
 
 For OpenAI, create a project and key only through the [OpenAI API key page](https://platform.openai.com/api-keys) and follow the [official API quickstart](https://platform.openai.com/docs/quickstart). Requests use HTTPS with an `Authorization: Bearer` header. Restrict the key to the project and endpoints required by the selected capabilities. For an OpenAI-compatible provider, use that provider's official console and documentation and verify its TLS base URL; compatibility must not be assumed from an unaffiliated proxy.
 
@@ -18,20 +20,19 @@ The doctor uses only an authenticated read-only identity request. It does not au
 
 ## X API
 
-Apply and create an app in the [X Developer Portal](https://developer.x.com/en/portal/dashboard). Use the [official authentication guidance](https://docs.x.com/fundamentals/authentication/overview). App-only Bearer authentication is preferred when the required read endpoint supports it; otherwise use OAuth 2.0 Authorization Code with PKCE and only `tweet.read` and `users.read`. The [X API v2 authentication mapping](https://docs.x.com/fundamentals/authentication/guides/v2-authentication-mapping) identifies the authentication methods and scopes accepted by each endpoint.
+Apply and create an app in the [X Developer Portal](https://developer.x.com/en/portal/dashboard). Version 1 supports only an OAuth 2.0 Authorization Code with PKCE user-context access token with `tweet.read` and `users.read`; follow the [official OAuth 2.0 Authorization Code with PKCE guide](https://docs.x.com/fundamentals/authentication/oauth-2-0/authorization-code). The [X API v2 authentication mapping](https://docs.x.com/fundamentals/authentication/guides/v2-authentication-mapping) identifies the scopes accepted by each endpoint. App-only authentication is not accepted by this version; it may be added as an explicit future mode rather than silently sharing the user-token field.
 
-Do not request write, direct-message, offline, or account-management permissions for read-only ingestion. The doctor performs a minimal `GET` identity/read request and never posts, follows, likes, or deletes content.
+Do not request write, direct-message, offline, or account-management permissions for read-only ingestion. Doctor performs `GET https://api.x.com/2/users/me` with the selected user-context token and never posts, follows, likes, or deletes content.
 
 ## Feishu
 
-Create an enterprise app in the [Feishu Open Platform](https://open.feishu.cn/app) and add bot capability only if the destination workflow needs it. Choose one identity deliberately:
+Create an enterprise app in the [Feishu Open Platform](https://open.feishu.cn/app) and add bot capability. Version 1 supports the `app-bot` mode: setup stores the App ID in YAML and the App Secret in `.env`. Doctor exchanges those credentials through the official tenant-token endpoint, keeps the temporary `tenant_access_token` in memory, and then reads bot info. Users must not pre-fill or persist a tenant token.
 
-- `tenant_access_token` for resources owned or explicitly shared with the app/bot.
-- OAuth `user_access_token` when publishing must act as a consenting user.
+A future version may add an explicit `lark-cli` user mode for actions performed as a consenting user. It is not part of the version 1 doctor and is never probed when `app-bot` is selected.
 
 Follow Feishu's [API permission guide](https://open.feishu.cn/document/server-docs/application-scope/introduction) and select only the exact document/drive scopes shown on the API operations used by the workflow. Restrict the app's data-access range as described in [Configure app data permissions](https://open.feishu.cn/document/home/introduction-to-scope-and-authorization/configure-app-data-permissions). Do not grant broad contact, mail, task, or organization access unless a separately enabled feature requires it.
 
-The doctor checks basic app/bot availability with a read-only `GET`. It does not create documents, send messages, or alter permissions.
+After the required token exchange, doctor checks basic app/bot availability with a read-only `GET`. It does not create documents, send messages, or alter permissions.
 
 ## Obsidian filesystem access
 
