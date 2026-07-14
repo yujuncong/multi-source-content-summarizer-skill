@@ -1,0 +1,58 @@
+import OpenAI from "openai";
+import { AppError } from "../domain/errors.js";
+
+export interface ProviderClientConfig { apiKey: string; baseUrl?: string; timeoutMs?: number }
+export interface RetryOptions { maxAttempts?: number; sleep?: (ms: number) => Promise<void>; random?: () => number; signal?: AbortSignal }
+
+function safeBaseUrl(value: string): string {
+  const url = new URL(value);
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
+    throw new AppError({ code: "AI_CONFIG_INVALID", retryable: false, publicMessage: "AI base URL must be a credential-free HTTPS URL" });
+  }
+  return value.replace(/\/$/, "");
+}
+
+export function createConfiguredOpenAIClient(config: ProviderClientConfig): OpenAI {
+  if (!config.apiKey.trim()) throw new AppError({ code: "AI_CONFIG_INVALID", retryable: false, publicMessage: "AI API key is required" });
+  const client = new OpenAI({ apiKey: config.apiKey, ...(config.baseUrl ? { baseURL: safeBaseUrl(config.baseUrl) } : {}), timeout: config.timeoutMs ?? 60_000, maxRetries: 0 });
+  Object.defineProperty(client, "toJSON", {
+    value: () => ({ provider: "openai-compatible", baseURL: client.baseURL }),
+    enumerable: false,
+  });
+  return client;
+}
+
+export function assertNotAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new AppError({ code: "AI_CANCELLED", retryable: false, publicMessage: "AI operation was cancelled" });
+}
+
+function statusOf(error: unknown): number | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const value = Reflect.get(error, "status");
+  return typeof value === "number" ? value : undefined;
+}
+
+function normalize(error: unknown): AppError {
+  if (error instanceof AppError) return error;
+  const status = statusOf(error);
+  if (status === 401 || status === 403) return new AppError({ code: "AI_AUTH_FAILED", retryable: false, publicMessage: "AI provider authentication failed" });
+  if (status === 400 || status === 404 || status === 415 || status === 422) return new AppError({ code: "AI_MODALITY_UNSUPPORTED", retryable: false, publicMessage: "The selected AI model does not support this request" });
+  if (status === 429 || (status !== undefined && status >= 500)) return new AppError({ code: "AI_TEMPORARY_FAILURE", retryable: true, publicMessage: "AI provider is temporarily unavailable" });
+  if (error instanceof Error && error.name === "AbortError") return new AppError({ code: "AI_CANCELLED", retryable: false, publicMessage: "AI operation was cancelled" });
+  return new AppError({ code: "AI_PROVIDER_FAILED", retryable: false, publicMessage: "AI provider request failed" });
+}
+
+export async function withProviderRetry<T>(operation: () => Promise<T>, options: RetryOptions = {}): Promise<T> {
+  const attempts = Math.max(1, options.maxAttempts ?? 3);
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const random = options.random ?? Math.random;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    assertNotAborted(options.signal);
+    try { return await operation(); } catch (error) {
+      const normalized = normalize(error);
+      if (!normalized.retryable || attempt === attempts) throw normalized;
+      await sleep(Math.round(250 * 2 ** (attempt - 1) + random() * 250));
+    }
+  }
+  throw new AppError({ code: "AI_PROVIDER_FAILED", retryable: false, publicMessage: "AI provider request failed" });
+}
