@@ -6,12 +6,23 @@ const modelConfigSchema = z
   })
   .strict();
 
+const aiProviderSchema = z.string().trim().pipe(z.enum(["openai", "openai-compatible"]));
+
 const aiConfigSchema = z
   .object({
-    provider: z.string().trim().min(1).optional(),
-    baseUrl: z.url().optional(),
+    provider: aiProviderSchema.optional(),
+    baseUrl: z.string().trim().pipe(z.url()).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((value, context) => {
+    if (value.provider === "openai-compatible" && !value.baseUrl) {
+      context.addIssue({
+        code: "custom",
+        path: ["baseUrl"],
+        message: "baseUrl is required for the openai-compatible provider",
+      });
+    }
+  });
 
 export const appConfigSchema = z
   .object({

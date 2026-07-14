@@ -44,19 +44,28 @@ export function parseConfig(input: unknown, environment: Environment = process.e
   const pathFields = pathFieldsSchema.parse(input);
   assertSeparateRoots(pathFields.cacheRoot, pathFields.obsidian.vaultPath);
 
-  const parsed = appConfigSchema.parse(input);
+  const rawConfig = input as Record<string, unknown>;
+  const rawAi =
+    rawConfig.ai !== null && typeof rawConfig.ai === "object" && !Array.isArray(rawConfig.ai)
+      ? (rawConfig.ai as Record<string, unknown>)
+      : {};
+  const mergedAi = {
+    ...rawAi,
+    ...(environment.AI_PROVIDER !== undefined ? { provider: environment.AI_PROVIDER } : {}),
+    ...(environment.OPENAI_COMPATIBLE_BASE_URL !== undefined
+      ? { baseUrl: environment.OPENAI_COMPATIBLE_BASE_URL }
+      : {}),
+  };
+  const mergedInput = {
+    ...rawConfig,
+    ...(Object.keys(mergedAi).length > 0 ? { ai: mergedAi } : {}),
+  };
+  const parsed = appConfigSchema.parse(mergedInput);
   const config = {
     ...parsed,
     cacheRoot: path.resolve(parsed.cacheRoot),
     obsidian: { vaultPath: path.resolve(parsed.obsidian.vaultPath) },
-    ai: Object.freeze({
-      ...(parsed.ai?.provider ? { provider: parsed.ai.provider } : {}),
-      ...(parsed.ai?.baseUrl ? { baseUrl: parsed.ai.baseUrl } : {}),
-      ...(environment.AI_PROVIDER ? { provider: environment.AI_PROVIDER } : {}),
-      ...(environment.OPENAI_COMPATIBLE_BASE_URL
-        ? { baseUrl: environment.OPENAI_COMPATIBLE_BASE_URL }
-        : {}),
-    }),
+    ai: Object.freeze(parsed.ai ?? {}),
   } as AppConfig;
 
   Object.defineProperty(config, "secrets", {
