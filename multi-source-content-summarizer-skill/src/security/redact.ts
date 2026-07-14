@@ -1,8 +1,10 @@
 const REDACTED = "[REDACTED]";
-const SECRET_KEYS = /^(authorization|apikey|password|secret|accesstoken|refreshtoken|clientsecret|cookie)$/i;
+const EXACT_SECRET_KEYS = new Set(["authorization", "cookie"]);
+const SECRET_SUFFIXES = ["apikey", "password", "secret", "accesstoken", "refreshtoken"];
 
 function isSecretKey(key: string): boolean {
-  return SECRET_KEYS.test(key.replace(/[-_\s]/g, ""));
+  const normalized = key.replace(/[-_\s]/g, "").toLowerCase();
+  return EXACT_SECRET_KEYS.has(normalized) || SECRET_SUFFIXES.some((suffix) => normalized.endsWith(suffix));
 }
 
 function redact(value: unknown, seen: WeakMap<object, unknown>): unknown {
@@ -18,7 +20,10 @@ function redact(value: unknown, seen: WeakMap<object, unknown>): unknown {
     return copy;
   }
 
-  const copy: Record<string, unknown> = {};
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value;
+
+  const copy = Object.create(null) as Record<string, unknown>;
   seen.set(value, copy);
   for (const [key, entry] of Object.entries(value)) {
     copy[key] = isSecretKey(key) ? REDACTED : redact(entry, seen);

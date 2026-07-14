@@ -6,6 +6,13 @@ const modelConfigSchema = z
   })
   .strict();
 
+const aiConfigSchema = z
+  .object({
+    provider: z.string().trim().min(1).optional(),
+    baseUrl: z.url().optional(),
+  })
+  .strict();
+
 export const appConfigSchema = z
   .object({
     cacheRoot: z.string().trim().min(1),
@@ -21,13 +28,15 @@ export const appConfigSchema = z
         summary: modelConfigSchema,
       })
       .strict(),
+    ai: aiConfigSchema.optional(),
   })
   .strict();
 
 export interface AppSecrets {
-  openaiApiKey?: string;
+  aiApiKey?: string;
 }
 
-export type AppConfig = z.infer<typeof appConfigSchema> & {
+export type AppConfig = Omit<z.infer<typeof appConfigSchema>, "ai"> & {
+  readonly ai: Readonly<z.infer<typeof aiConfigSchema>>;
   readonly secrets: Readonly<AppSecrets>;
 };
