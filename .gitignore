@@ -1,0 +1,4 @@
+.firecrawl/
+.worktrees/
+.superpowers/
+node_modules/
