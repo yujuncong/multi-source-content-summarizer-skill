@@ -10,12 +10,12 @@ export interface VisionOptions { client: ResponsesClient; model: string; timeout
 const visionSchema = z.object({ description: z.string().min(1), ocrText: z.string(), reason: z.array(z.string()) }).strict();
 const visionJsonSchema = { type: "object", additionalProperties: false, required: ["description", "ocrText", "reason"], properties: { description: { type: "string" }, ocrText: { type: "string" }, reason: { type: "array", items: { type: "string" } } } };
 
-function timestampOf(name: string): number | undefined { const match = name.match(/(?:frame[-_])?(\d+)(?:ms)?\.(?:jpe?g|png|webp)$/i); return match ? Number(match[1]) : undefined; }
+function timestampOf(name: string): number | undefined { const match = name.match(/(?:frame[-_])?(\d+)(?:ms)?\.(?:jpe?g|png|webp)$/i); if (!match) return undefined; const value = Number(match[1]); return Number.isSafeInteger(value) && value >= 0 ? value : undefined; }
 function mime(name: string): string { return name.toLowerCase().endsWith(".png") ? "image/png" : name.toLowerCase().endsWith(".webp") ? "image/webp" : "image/jpeg"; }
 
 export function createVisionProvider(options: VisionOptions): VisionProvider {
   return { async analyze({ targetDir, signal }) {
-    const files = (await readdir(targetDir)).filter((name) => timestampOf(name) !== undefined).sort();
+    const files = (await readdir(targetDir)).filter((name) => timestampOf(name) !== undefined).sort((a, b) => timestampOf(a)! - timestampOf(b)!);
     const evidence = [];
     for (const name of files) {
       assertNotAborted(signal);

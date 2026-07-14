@@ -2,9 +2,14 @@ import { z } from "zod";
 
 const modelConfigSchema = z
   .object({
+    provider: z.enum(["openai", "openai-compatible"]),
     model: z.string().trim().min(1),
+    baseUrl: z.string().trim().url().optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((value, context) => {
+    if (value.provider === "openai-compatible" && !value.baseUrl) context.addIssue({ code: "custom", path: ["baseUrl"], message: "baseUrl is required for the openai-compatible provider" });
+  });
 
 const aiProviderSchema = z.string().trim().pipe(z.enum(["openai", "openai-compatible"]));
 
@@ -45,6 +50,7 @@ export const appConfigSchema = z
 
 export interface AppSecrets {
   aiApiKey?: string;
+  aiApiKeys: Readonly<Partial<Record<"transcription" | "vision" | "summary", string>>>;
 }
 
 export type AppConfig = Omit<z.infer<typeof appConfigSchema>, "ai"> & {

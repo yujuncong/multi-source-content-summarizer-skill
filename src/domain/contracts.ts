@@ -46,14 +46,22 @@ export interface KnowledgeCard {
   body: string;
   links: string[];
   provenance: "extracted" | "inferred" | "ambiguous";
+  evidence: EvidenceReference[];
+}
+
+export interface EvidenceReference {
+  timestampMs?: number;
+  framePath?: string;
+  sourceQuote?: string;
 }
 
 export interface SummaryResult {
   abstract: string;
+  abstractEvidence: EvidenceReference[];
   sections: Array<{
     title: string;
     body: string;
-    evidence: Array<{ timestampMs?: number; framePath?: string; sourceQuote?: string }>;
+    evidence: EvidenceReference[];
   }>;
   cards: KnowledgeCard[];
 }

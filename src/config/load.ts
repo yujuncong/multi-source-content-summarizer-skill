@@ -37,6 +37,11 @@ function readSecrets(environment: Environment): Readonly<AppSecrets> {
   const aiApiKey = environment.AI_API_KEY || environment.OPENAI_API_KEY;
   return Object.freeze({
     ...(aiApiKey ? { aiApiKey } : {}),
+    aiApiKeys: Object.freeze({
+      ...(environment.TRANSCRIPTION_API_KEY || aiApiKey ? { transcription: environment.TRANSCRIPTION_API_KEY || aiApiKey } : {}),
+      ...(environment.VISION_API_KEY || aiApiKey ? { vision: environment.VISION_API_KEY || aiApiKey } : {}),
+      ...(environment.SUMMARY_API_KEY || aiApiKey ? { summary: environment.SUMMARY_API_KEY || aiApiKey } : {}),
+    }),
   });
 }
 
@@ -58,6 +63,14 @@ export function parseConfig(input: unknown, environment: Environment = process.e
   };
   const mergedInput = {
     ...rawConfig,
+    models: Object.fromEntries(Object.entries((rawConfig.models ?? {}) as Record<string, unknown>).map(([capability, raw]) => {
+      const selection = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+      const providerValue = selection.provider ?? mergedAi.provider ?? "openai";
+      const provider = typeof providerValue === "string" ? providerValue.trim() : providerValue;
+      const baseUrlValue = selection.baseUrl ?? (provider === "openai-compatible" ? mergedAi.baseUrl : undefined);
+      const baseUrl = typeof baseUrlValue === "string" ? baseUrlValue.trim() : baseUrlValue;
+      return [capability, { ...selection, provider, ...(baseUrl ? { baseUrl } : {}) }];
+    })),
     ...(Object.keys(mergedAi).length > 0 ? { ai: mergedAi } : {}),
   };
   const parsed = appConfigSchema.parse(mergedInput);
