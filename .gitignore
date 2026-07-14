@@ -1,6 +1,8 @@
 node_modules/
 dist/
 .env
+.env.bak-*
+.env.tmp-*
 .npm-cache/
 coverage/
 *.log

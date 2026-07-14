@@ -1,8 +1,8 @@
 # Setup and least-privilege protocol guide
 
-Run `mscs setup`, which writes non-secret settings to `mscs.config.yaml` and secrets to the gitignored `.env`, then run `mscs doctor` or `mscs doctor --json` before processing sources. Existing files are backed up before atomic replacement, unknown YAML settings and environment variables are preserved, and `.env` is restricted to the current account where the operating system supports POSIX-style modes. Enable only the connectors needed for the intended workflow. Disabled connectors do not require credentials and do not make the doctor fail as a whole.
+Run `mscs setup`, which writes non-secret settings to `mscs.config.yaml` and secrets to the gitignored `.env`, then run `mscs doctor` or `mscs doctor --json` before processing sources. Existing files are backed up before atomic replacement, unknown YAML settings and environment variables are preserved, and only the newest three backups per file are retained. `.env`, its temporary files, and `.env.bak-*` are gitignored. The live secret file and every retained secret backup are set to mode `0600`; on Windows, where POSIX mode bits are not fully representable, chmod is best-effort and access remains governed by the user's ACL. Enable only the connectors needed for the intended workflow. Disabled connectors do not require credentials and do not make the doctor fail as a whole.
 
-Secrets belong in environment variables or an operating-system secret store. Do not put API keys, client secrets, access or refresh tokens, cookies, signed URLs, or authorization headers in YAML, Markdown, logs, command history, screenshots, or support reports. The examples below deliberately contain no credential values.
+Secrets belong in environment variables or an operating-system secret store. Secret prompts suppress terminal echo on TTY input and do not echo piped non-TTY input; cancellation and timeout still apply. Do not put API keys, client secrets, access or refresh tokens, cookies, signed URLs, or authorization headers in YAML, Markdown, logs, command history, screenshots, or support reports. The examples below deliberately contain no credential values.
 
 ## Model capabilities
 
@@ -18,7 +18,7 @@ Different capabilities may use different providers and credentials. Set `TRANSCR
 
 Register an application through the [Baidu Developer Center](https://developer.baidu.com/). Complete Baidu's OAuth 2.0 authorization-code flow through the official application outside this CLI, using an exact registered HTTPS redirect URI and only the read scopes required by the source. Version 1 setup then accepts the resulting access token through the secret prompt and stores it as `BAIDU_ACCESS_TOKEN`; YAML records `oauth2-access-token` mode. Renew an expired token through the same official OAuth application flow. Do not enter a client secret, authorization code, or refresh token into the access-token prompt, and do not use password collection, copied browser sessions, or undocumented endpoints.
 
-Doctor uses that exact `BAIDU_ACCESS_TOKEN` for an authenticated read-only identity request and rejects HTTP 200 responses that contain Baidu's business-error envelope. It does not authorize the application, exchange authorization codes, or mutate account data.
+Doctor sends that exact `BAIDU_ACCESS_TOKEN` as Baidu's documented `access_token` query parameter on the authenticated read-only identity request and rejects HTTP 200 responses that contain Baidu's business-error envelope. Request URLs and thrown network errors are normalized to static capability messages, so the query token is never copied into JSON, human-readable output, logs, or error text. Doctor does not authorize the application, exchange authorization codes, or mutate account data.
 
 ## X API
 

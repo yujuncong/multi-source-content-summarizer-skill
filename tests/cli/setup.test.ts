@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { PassThrough } from "node:stream";
 import { runSetup, type SetupProbes } from "../../src/cli/setup.js";
-import { ScriptedPromptIo, withAbortTimeout } from "../../src/cli/prompts.js";
+import { ReadlinePromptIo, ScriptedPromptIo, withAbortTimeout } from "../../src/cli/prompts.js";
 
 function fakeProbes(): SetupProbes & { modalityChecks: string[] } {
   const modalityChecks: string[] = [];
@@ -130,4 +131,48 @@ describe("runSetup", () => {
     await expect(withAbortTimeout(() => new Promise<string>(() => undefined), { timeoutMs: 5 }))
       .rejects.toThrow(/timed out/i);
   }, 100);
+
+  it.each([true, false])("does not echo secret input in TTY=%s mode", async (isTty) => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let rendered = "";
+    output.on("data", (chunk) => { rendered += chunk.toString(); });
+    const io = new ReadlinePromptIo(input, output, {
+      isTty,
+      createInterface({ output: readlineOutput }) {
+        return {
+          async question() {
+            readlineOutput.write("hidden-value");
+            return "hidden-value";
+          },
+          close() {},
+        };
+      },
+    });
+
+    const value = await io.askSecret("Secret credential", new AbortController().signal);
+
+    expect(value).toBe("hidden-value");
+    expect(rendered).toContain("Secret credential");
+    expect(rendered).not.toContain("hidden-value");
+    io.close();
+  });
+
+  it("aborts hidden secret input", async () => {
+    const controller = new AbortController();
+    const io = new ReadlinePromptIo(new PassThrough(), new PassThrough(), {
+      isTty: true,
+      createInterface() {
+        return {
+          question(_query, options) {
+            return new Promise((_resolve, reject) => options?.signal?.addEventListener("abort", () => reject(options.signal?.reason)));
+          },
+          close() {},
+        };
+      },
+    });
+    const pending = io.askSecret("Secret credential", controller.signal);
+    controller.abort(new Error("cancelled"));
+    await expect(pending).rejects.toThrow(/cancelled/i);
+  });
 });

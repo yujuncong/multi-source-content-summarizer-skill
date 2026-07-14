@@ -1,6 +1,7 @@
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import { runCli, runMcpCli } from "../../src/cli-runtime.js";
 import { ScriptedPromptIo } from "../../src/cli/prompts.js";
@@ -107,9 +108,44 @@ describe("CLI entrypoints", () => {
       expect(env).not.toContain("old-secret");
       if (process.platform !== "win32") {
         expect(statSync(path.join(directory, ".env")).mode & 0o077).toBe(0);
+        const backup = files.find((name) => name.startsWith(".env.bak-"))!;
+        expect(statSync(path.join(directory, backup)).mode & 0o077).toBe(0);
       } else {
         expect(statSync(path.join(directory, ".env")).isFile()).toBe(true);
       }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("git-ignores env backups and retains only the newest bounded set", async () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "mscs-cli-backups-"));
+    writeFileSync(path.join(directory, ".env"), "CUSTOM=keep\n", "utf8");
+    const makePrompt = (index: number) => new ScriptedPromptIo([
+      "openai", "no", "transcribe-model",
+      "openai", "no", "vision-model",
+      "openai", "no", "summary-model",
+      "no", "yes", `secret-${index}`, "no", "no", "no",
+    ]);
+    try {
+      for (let index = 0; index < 6; index++) {
+        await runCli(["setup"], captureIo().io, {
+          cwd: directory,
+          promptIo: makePrompt(index),
+          setupProbes: {
+            async discoverModels() { return []; },
+            async probeModel() { return { ok: true }; },
+          },
+        });
+      }
+      expect(readdirSync(directory).filter((name) => name.startsWith(".env.bak-"))).toHaveLength(3);
+
+      const repoRoot = path.resolve(new URL("../../..", import.meta.url).pathname.replace(/^\/(?:([A-Za-z]:))/, "$1").replace(/%20/g, " "));
+      const ignored = spawnSync("git", ["check-ignore", "multi-source-content-summarizer-skill/.env.bak-review"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+      });
+      expect(ignored.status, ignored.stderr).toBe(0);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
