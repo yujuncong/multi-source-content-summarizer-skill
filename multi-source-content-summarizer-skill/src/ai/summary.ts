@@ -1,55 +1,73 @@
 import { z } from "zod";
-import type { FrameEvidence, SummaryProvider, SummaryResult, TranscriptSegment } from "../domain/contracts.js";
+import type { EvidenceReference, FrameEvidence, SummaryProvider, SummaryResult, TranscriptSegment } from "../domain/contracts.js";
 import { AppError } from "../domain/errors.js";
 import { assertNotAborted, withProviderRetry } from "./openai-client.js";
 import { quoteSourceData, SUMMARY_INSTRUCTIONS } from "./prompts.js";
 
 interface ResponsesClient { responses: { create(body: Record<string, unknown>, options?: { signal?: AbortSignal; timeout?: number }): Promise<unknown> } }
-export interface SummaryOptions { client: ResponsesClient; model: string; transcriptChunkSize?: number; timeoutMs?: number; maxAttempts?: number }
-const evidenceSchema = z.object({ timestampMs: z.number().int().nonnegative().optional(), framePath: z.string().min(1).optional(), sourceQuote: z.string().min(1).optional() }).strict().refine((v) => v.timestampMs !== undefined || v.framePath !== undefined || v.sourceQuote !== undefined);
-const cardSchema = z.object({ slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/), title: z.string().min(1), summary: z.string().min(1), body: z.string().min(1), links: z.array(z.string()), provenance: z.enum(["extracted", "inferred", "ambiguous"]), evidence: z.array(evidenceSchema).min(1) }).strict();
-const summarySchema = z.object({ abstract: z.string().min(1), sections: z.array(z.object({ title: z.string().min(1), body: z.string().min(1), evidence: z.array(evidenceSchema).min(1) }).strict()), cards: z.array(cardSchema) }).strict();
-const evidenceJsonSchema = { type: "object", additionalProperties: false, properties: { timestampMs: { type: "integer" }, framePath: { type: "string" }, sourceQuote: { type: "string" } } };
-const jsonSchema = { type: "object", additionalProperties: false, required: ["abstract", "sections", "cards"], properties: { abstract: { type: "string" }, sections: { type: "array", items: { type: "object", additionalProperties: false, required: ["title", "body", "evidence"], properties: { title: { type: "string" }, body: { type: "string" }, evidence: { type: "array", items: evidenceJsonSchema } } } }, cards: { type: "array", items: { type: "object", additionalProperties: false, required: ["slug", "title", "summary", "body", "links", "provenance", "evidence"], properties: { slug: { type: "string" }, title: { type: "string" }, summary: { type: "string" }, body: { type: "string" }, links: { type: "array", items: { type: "string" } }, provenance: { enum: ["extracted", "inferred", "ambiguous"] }, evidence: { type: "array", items: evidenceJsonSchema } } } } } };
+export interface SummaryOptions { client: ResponsesClient; model: string; transcriptChunkSize?: number; maxInputChars?: number; timeoutMs?: number; maxAttempts?: number }
 
-function chunks<T>(items: T[], size: number): T[][] { const result: T[][] = []; for (let i = 0; i < items.length; i += size) result.push(items.slice(i, i + size)); return result.length ? result : [[]]; }
+const rawEvidenceSchema = z.object({ timestampMs: z.number().int().nonnegative().nullable(), framePath: z.string().min(1).nullable(), sourceQuote: z.string().min(1).nullable() }).strict().refine((v) => v.timestampMs !== null || v.framePath !== null || v.sourceQuote !== null);
+const rawCardSchema = z.object({ slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/), title: z.string().min(1), summary: z.string().min(1), body: z.string().min(1), links: z.array(z.string()), provenance: z.enum(["extracted", "inferred", "ambiguous"]), evidence: z.array(rawEvidenceSchema).min(1) }).strict();
+const rawSummarySchema = z.object({ abstract: z.string().min(1), abstractEvidence: z.array(rawEvidenceSchema).min(1), sections: z.array(z.object({ title: z.string().min(1), body: z.string().min(1), evidence: z.array(rawEvidenceSchema).min(1) }).strict()), cards: z.array(rawCardSchema) }).strict();
+type RawSummary = z.infer<typeof rawSummarySchema>;
+
+const evidenceJsonSchema = { type: "object", additionalProperties: false, required: ["timestampMs", "framePath", "sourceQuote"], properties: { timestampMs: { type: ["integer", "null"] }, framePath: { type: ["string", "null"] }, sourceQuote: { type: ["string", "null"] } }, anyOf: [{ properties: { timestampMs: { type: "integer" } } }, { properties: { framePath: { type: "string" } } }, { properties: { sourceQuote: { type: "string" } } }] };
+const jsonSchema = { type: "object", additionalProperties: false, required: ["abstract", "abstractEvidence", "sections", "cards"], properties: { abstract: { type: "string" }, abstractEvidence: { type: "array", minItems: 1, items: evidenceJsonSchema }, sections: { type: "array", items: { type: "object", additionalProperties: false, required: ["title", "body", "evidence"], properties: { title: { type: "string" }, body: { type: "string" }, evidence: { type: "array", minItems: 1, items: evidenceJsonSchema } } } }, cards: { type: "array", items: { type: "object", additionalProperties: false, required: ["slug", "title", "summary", "body", "links", "provenance", "evidence"], properties: { slug: { type: "string" }, title: { type: "string" }, summary: { type: "string" }, body: { type: "string" }, links: { type: "array", items: { type: "string" } }, provenance: { type: "string", enum: ["extracted", "inferred", "ambiguous"] }, evidence: { type: "array", minItems: 1, items: evidenceJsonSchema } } } } } } as const;
+
 function outputText(raw: unknown): string | undefined { return raw && typeof raw === "object" && typeof Reflect.get(raw, "output_text") === "string" ? Reflect.get(raw, "output_text") as string : undefined; }
-type GroundedSummary = z.infer<typeof summarySchema>;
-function parseSummary(raw: unknown): GroundedSummary { try { const parsed = summarySchema.safeParse(JSON.parse(outputText(raw) ?? "")); if (parsed.success) return parsed.data; } catch { /* normalized below */ } throw new AppError({ code: "AI_RESPONSE_INVALID", retryable: false, publicMessage: "AI summary response was invalid" }); }
+function parseSummary(raw: unknown): RawSummary { try { const parsed = rawSummarySchema.safeParse(JSON.parse(outputText(raw) ?? "")); if (parsed.success) return parsed.data; } catch { /* normalized below */ } throw new AppError({ code: "AI_RESPONSE_INVALID", retryable: false, publicMessage: "AI summary response was invalid" }); }
+function cleanEvidence(value: z.infer<typeof rawEvidenceSchema>): EvidenceReference { return { ...(value.timestampMs !== null ? { timestampMs: value.timestampMs } : {}), ...(value.framePath !== null ? { framePath: value.framePath } : {}), ...(value.sourceQuote !== null ? { sourceQuote: value.sourceQuote } : {}) }; }
+function cleanSummary(value: RawSummary): SummaryResult { return { abstract: value.abstract, abstractEvidence: value.abstractEvidence.map(cleanEvidence), sections: value.sections.map((section) => ({ ...section, evidence: section.evidence.map(cleanEvidence) })), cards: value.cards.map((card) => ({ ...card, evidence: card.evidence.map(cleanEvidence) })) }; }
 
-function validateEvidence(result: GroundedSummary, transcript: TranscriptSegment[], frames: FrameEvidence[]): void {
+function allEvidence(result: SummaryResult): EvidenceReference[] { return [...result.abstractEvidence, ...result.sections.flatMap((section) => section.evidence), ...result.cards.flatMap((card) => card.evidence)]; }
+function validateEvidence(result: SummaryResult, transcript: TranscriptSegment[], frames: FrameEvidence[], sourceText?: string): void {
   const paths = new Set(frames.map((frame) => frame.path));
-  const validTimestamp = (value: number) => frames.some((frame) => frame.timestampMs === value) || transcript.some((segment) => value >= segment.startMs && value <= segment.endMs);
-  for (const section of result.sections) for (const evidence of section.evidence) {
-    if ((evidence.timestampMs !== undefined && !validTimestamp(evidence.timestampMs)) || (evidence.framePath !== undefined && !paths.has(evidence.framePath))) {
-      throw new AppError({ code: "AI_EVIDENCE_INVALID", retryable: false, publicMessage: "AI summary referenced evidence that was not supplied" });
-    }
-  }
-  for (const card of result.cards) for (const evidence of card.evidence) {
-    if ((evidence.timestampMs !== undefined && !validTimestamp(evidence.timestampMs)) || (evidence.framePath !== undefined && !paths.has(evidence.framePath))) {
-      throw new AppError({ code: "AI_EVIDENCE_INVALID", retryable: false, publicMessage: "AI knowledge card referenced evidence that was not supplied" });
+  for (const evidence of allEvidence(result)) {
+    const segment = evidence.timestampMs === undefined ? undefined : transcript.find((item) => evidence.timestampMs! >= item.startMs && evidence.timestampMs! <= item.endMs);
+    if (evidence.timestampMs !== undefined && !segment && !frames.some((frame) => frame.timestampMs === evidence.timestampMs)) throwEvidence();
+    if (evidence.framePath !== undefined && !paths.has(evidence.framePath)) throwEvidence();
+    if (evidence.sourceQuote !== undefined) {
+      const haystacks = segment ? [segment.text, sourceText ?? ""] : [...transcript.map((item) => item.text), sourceText ?? ""];
+      if (!haystacks.some((text) => text.includes(evidence.sourceQuote!))) throwEvidence();
     }
   }
 }
+function throwEvidence(): never { throw new AppError({ code: "AI_EVIDENCE_INVALID", retryable: false, publicMessage: "AI summary referenced evidence that was not supplied" }); }
+
+function sourceIdentity(source: Parameters<SummaryProvider["summarize"]>[0]["source"]): object { return { kind: source.kind, contentId: source.contentId.slice(0, 128), title: source.title.slice(0, 128), ...(source.canonicalUrl ? { canonicalUrl: source.canonicalUrl.slice(0, 512) } : {}) }; }
+function splitText(text: string, size: number): string[] { const result: string[] = []; for (let i = 0; i < text.length; i += size) result.push(text.slice(i, i + size)); return result; }
+function transcriptUnits(transcript: TranscriptSegment[], maxChars: number, maxSegments: number): TranscriptSegment[][] {
+  const units: TranscriptSegment[][] = []; let current: TranscriptSegment[] = [];
+  const pieces = transcript.flatMap((segment) => splitText(segment.text, Math.max(50, Math.floor(maxChars / 2))).map((text) => ({ ...segment, text })));
+  for (const segment of pieces) { const candidate = [...current, segment]; if (current.length && (candidate.length > maxSegments || JSON.stringify(candidate).length > maxChars)) { units.push(current); current = [segment]; } else current = candidate; }
+  if (current.length) units.push(current); return units;
+}
+function groupsByBudget<T>(items: T[], budget: number): T[][] { const groups: T[][] = []; let current: T[] = []; for (const item of items) { const next = [...current, item]; if (current.length && JSON.stringify(next).length > budget) { groups.push(current); current = [item]; } else current = next; } if (current.length) groups.push(current); return groups; }
 
 export function createSummaryProvider(options: SummaryOptions): SummaryProvider {
-  const chunkSize = Math.max(1, options.transcriptChunkSize ?? 200);
-  const request = async (payload: unknown, signal: AbortSignal): Promise<GroundedSummary> => {
-    assertNotAborted(signal);
-    const raw = await withProviderRetry(() => options.client.responses.create({ model: options.model, instructions: SUMMARY_INSTRUCTIONS, input: [{ role: "user", content: [{ type: "input_text", text: quoteSourceData(payload) }] }], text: { format: { type: "json_schema", name: "content_summary", strict: true, schema: jsonSchema } } }, { signal, timeout: options.timeoutMs ?? 120_000 }), { maxAttempts: options.maxAttempts, signal });
-    return parseSummary(raw);
+  const maxChars = Math.max(500, options.maxInputChars ?? 12_000); const transcriptMax = Math.max(1, options.transcriptChunkSize ?? 200); const contentBudget = maxChars;
+  const request = async (payload: unknown, signal: AbortSignal): Promise<SummaryResult> => {
+    assertNotAborted(signal); const quoted = quoteSourceData(payload);
+    if (quoted.length > maxChars + 200) throw new AppError({ code: "AI_INPUT_TOO_LARGE", retryable: false, publicMessage: "AI summary input chunk exceeded its configured budget" });
+    const raw = await withProviderRetry(() => options.client.responses.create({ model: options.model, instructions: SUMMARY_INSTRUCTIONS, input: [{ role: "user", content: [{ type: "input_text", text: quoted }] }], text: { format: { type: "json_schema", name: "content_summary", strict: true, schema: jsonSchema } } }, { signal, timeout: options.timeoutMs ?? 120_000 }), { maxAttempts: options.maxAttempts, signal });
+    return cleanSummary(parseSummary(raw));
   };
   return { async summarize(input) {
-    assertNotAborted(input.signal);
-    const transcriptChunks = chunks(input.transcript, chunkSize);
-    let result: GroundedSummary;
-    if (transcriptChunks.length === 1) result = await request({ source: input.source, transcript: input.transcript, frames: input.frames, sourceText: input.sourceText }, input.signal);
-    else {
-      const partials = [];
-      for (const transcript of transcriptChunks) partials.push(await request({ phase: "timestamped_chunk", source: input.source, transcript, frames: input.frames.filter((frame) => transcript.some((segment) => frame.timestampMs >= segment.startMs && frame.timestampMs <= segment.endMs)), sourceText: input.sourceText }, input.signal));
-      result = await request({ phase: "merge_complete_note_and_cards", source: input.source, partials, allowedTranscript: input.transcript, allowedFrames: input.frames }, input.signal);
+    const identity = sourceIdentity(input.source); const partials: SummaryResult[] = [];
+    for (const transcript of transcriptUnits(input.transcript, contentBudget, transcriptMax)) partials.push(await request({ phase: "timestamped_chunk", source: identity, transcript }, input.signal));
+    const safeFrames = input.frames.map((frame) => ({ timestampMs: frame.timestampMs, framePath: frame.path.slice(0, 300), ocrText: frame.ocrText.slice(0, 100), reason: frame.reason.slice(0, 5).map((reason) => reason.slice(0, 60)) }));
+    for (const frames of groupsByBudget(safeFrames, contentBudget)) partials.push(await request({ phase: "frame_evidence_chunk", source: identity, frames }, input.signal));
+    for (const sourceText of splitText(input.sourceText ?? "", contentBudget)) partials.push(await request({ phase: "source_text_chunk", source: identity, sourceText }, input.signal));
+    if (!partials.length) partials.push(await request({ phase: "empty_source", source: identity }, input.signal));
+    let level = partials;
+    while (true) {
+      const groups = groupsByBudget(level, contentBudget);
+      if (groups.length === 1) { const result = await request({ phase: "merge_complete_note_and_cards", source: identity, partials: groups[0] }, input.signal); validateEvidence(result, input.transcript, input.frames, input.sourceText); return result; }
+      const next: SummaryResult[] = [];
+      for (const group of groups) next.push(await request({ phase: "merge_partial_summaries", source: identity, partials: group }, input.signal));
+      if (next.length >= level.length) throw new AppError({ code: "AI_OUTPUT_TOO_LARGE", retryable: false, publicMessage: "AI partial summaries exceeded the merge budget" });
+      level = next;
     }
-    validateEvidence(result, input.transcript, input.frames);
-    return result as SummaryResult;
   } };
 }

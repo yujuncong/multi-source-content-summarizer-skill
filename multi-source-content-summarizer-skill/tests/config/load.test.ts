@@ -65,6 +65,17 @@ describe("parseConfig", () => {
       }),
     ).toThrow(/vision|summary/i);
   });
+
+  it("supports independent provider endpoints and secret keys for every capability", () => {
+    const config = parseConfig({ ...validConfig, models: {
+      transcription: { provider: "openai", model: "speech" },
+      vision: { provider: "openai-compatible", baseUrl: "https://vision.test/v1", model: "vision" },
+      summary: { provider: "openai-compatible", baseUrl: "https://summary.test/v1", model: "summary" },
+    } }, { TRANSCRIPTION_API_KEY: "t-secret", VISION_API_KEY: "v-secret", SUMMARY_API_KEY: "s-secret" });
+    expect(config.models.vision.baseUrl).toBe("https://vision.test/v1");
+    expect(config.secrets.aiApiKeys).toEqual({ transcription: "t-secret", vision: "v-secret", summary: "s-secret" });
+    expect(JSON.stringify(config)).not.toMatch(/t-secret|v-secret|s-secret/);
+  });
 });
 
 describe("loadConfig", () => {

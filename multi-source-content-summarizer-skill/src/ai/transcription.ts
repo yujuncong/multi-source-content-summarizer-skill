@@ -7,22 +7,49 @@ import { assertNotAborted, withProviderRetry } from "./openai-client.js";
 
 interface TranscriptionClient { audio: { transcriptions: { create(body: Record<string, unknown>, options?: { signal?: AbortSignal; timeout?: number }): Promise<unknown> } } }
 export interface TranscriptionOptions { client: TranscriptionClient; model: string; maxChunkBytes?: number; timeoutMs?: number; maxAttempts?: number }
-const responseSchema = z.object({ segments: z.array(z.object({ start: z.number().nonnegative(), end: z.number().nonnegative(), text: z.string(), speaker: z.string().optional() })), duration: z.number().positive().optional() });
+const segmentSchema = z.object({ start: z.number().finite().nonnegative(), end: z.number().finite().nonnegative(), text: z.string().trim().min(1), speaker: z.string().trim().min(1).optional() }).refine((value) => value.end >= value.start);
+const responseSchema = z.object({ segments: z.array(segmentSchema), duration: z.number().finite().positive().optional() });
+
+interface ParsedWav { header: Buffer; data: Buffer; blockAlign: number }
+function invalidWav(): never { throw new AppError({ code: "AI_MEDIA_INVALID", retryable: false, publicMessage: "Audio WAV container is malformed or unsupported" }); }
+
+function parsePcmWav(bytes: Buffer): ParsedWav | undefined {
+  if (bytes.length < 12 || bytes.subarray(0, 4).toString("ascii") !== "RIFF" || bytes.subarray(8, 12).toString("ascii") !== "WAVE") return undefined;
+  if (bytes.readUInt32LE(4) + 8 !== bytes.length) invalidWav();
+  let offset = 12; let fmt: Buffer | undefined; let data: Buffer | undefined;
+  while (offset < bytes.length) {
+    if (offset + 8 > bytes.length) invalidWav();
+    const id = bytes.subarray(offset, offset + 4).toString("ascii"); const size = bytes.readUInt32LE(offset + 4); const start = offset + 8; const end = start + size;
+    if (end > bytes.length) invalidWav();
+    if (id === "fmt ") fmt = bytes.subarray(start, end);
+    if (id === "data") { if (data) invalidWav(); data = bytes.subarray(start, end); }
+    offset = end + (size % 2);
+  }
+  if (offset !== bytes.length || !fmt || fmt.length < 16 || !data) invalidWav();
+  const format = fmt.readUInt16LE(0); const channels = fmt.readUInt16LE(2); const sampleRate = fmt.readUInt32LE(4); const byteRate = fmt.readUInt32LE(8); const blockAlign = fmt.readUInt16LE(12); const bits = fmt.readUInt16LE(14);
+  const expectedAlign = channels * bits / 8;
+  if (format !== 1 || channels < 1 || sampleRate < 1 || bits < 8 || bits % 8 !== 0 || !Number.isInteger(expectedAlign) || blockAlign !== expectedAlign || byteRate !== sampleRate * blockAlign || data.length === 0 || data.length % blockAlign !== 0) invalidWav();
+  const header = Buffer.alloc(44); header.write("RIFF", 0); header.write("WAVEfmt ", 8); header.writeUInt32LE(16, 16); fmt.copy(header, 20, 0, 16); header.write("data", 36);
+  return { header, data, blockAlign };
+}
 
 function boundedAudioChunks(bytes: Buffer, maxBytes: number): Buffer[] {
-  if (bytes.length <= maxBytes) return [bytes];
-  const canonicalWav = bytes.length >= 44 && bytes.subarray(0, 4).toString("ascii") === "RIFF" && bytes.subarray(8, 12).toString("ascii") === "WAVE" && bytes.subarray(36, 40).toString("ascii") === "data";
-  if (!canonicalWav || maxBytes <= 44) throw new AppError({ code: "AI_MEDIA_NORMALIZATION_REQUIRED", retryable: false, publicMessage: "Oversized audio must be normalized to PCM WAV before transcription" });
-  const payloadBytes = maxBytes - 44;
+  const wav = parsePcmWav(bytes);
+  if (!wav) {
+    if (bytes.length <= maxBytes) return [bytes];
+    throw new AppError({ code: "AI_MEDIA_NORMALIZATION_REQUIRED", retryable: false, publicMessage: "Oversized audio must be normalized to PCM WAV before transcription" });
+  }
+  if (maxBytes < 44 + wav.blockAlign) throw new AppError({ code: "AI_MEDIA_NORMALIZATION_REQUIRED", retryable: false, publicMessage: "Configured audio chunk size is too small for PCM WAV" });
+  const payloadBytes = Math.floor((maxBytes - 44) / wav.blockAlign) * wav.blockAlign;
   const result: Buffer[] = [];
-  for (let start = 44; start < bytes.length; start += payloadBytes) {
-    const payload = bytes.subarray(start, Math.min(start + payloadBytes, bytes.length));
-    const header = Buffer.from(bytes.subarray(0, 44));
+  for (let start = 0; start < wav.data.length; start += payloadBytes) {
+    const payload = wav.data.subarray(start, Math.min(start + payloadBytes, wav.data.length));
+    const header = Buffer.from(wav.header);
     header.writeUInt32LE(36 + payload.length, 4);
     header.writeUInt32LE(payload.length, 40);
     result.push(Buffer.concat([header, payload]));
   }
-  return result;
+  return result.length ? result : [Buffer.concat([wav.header, wav.data])];
 }
 
 export function createTranscriptionProvider(options: TranscriptionOptions): TranscriptionProvider {
