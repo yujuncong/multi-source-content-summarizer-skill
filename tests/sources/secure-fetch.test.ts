@@ -20,4 +20,19 @@ describe("pinned public transport", () => {
     await expect(transport.request(new URL("https://example.com/a"), { method: "GET", headers: {}, signal: new AbortController().signal, timeoutMs: 1000 })).rejects.toMatchObject({ code: "SECURE_TRANSPORT_BLOCKED" });
     expect(dial).not.toHaveBeenCalled();
   });
+
+  it("keeps one absolute deadline through a trickling response body", async () => {
+    const dial = async () => new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode("a")); setTimeout(() => { controller.enqueue(new TextEncoder().encode("b")); controller.close(); }, 180); } }));
+    const transport = new PinnedHttpTransport({ resolve: async () => [{ address: "93.184.216.34", family: 4 }], dial });
+    const response = await transport.request(new URL("https://example.com/slow"), { method: "GET", headers: {}, signal: new AbortController().signal, timeoutMs: 100 });
+    await expect(response.text()).rejects.toMatchObject({ code: "SECURE_TRANSPORT_TIMEOUT" });
+  });
+
+  it("falls back across bounded verified addresses within the same deadline", async () => {
+    const dial = vi.fn(async ({ address }: { address: string }) => { if (address === "93.184.216.34") throw new Error("first failed private-detail"); return new Response("ok"); });
+    const transport = new PinnedHttpTransport({ resolve: async () => [{ address: "93.184.216.34", family: 4 }, { address: "1.1.1.1", family: 4 }], dial: dial as never });
+    await expect((await transport.request(new URL("https://example.com/a"), { method: "GET", headers: {}, signal: new AbortController().signal, timeoutMs: 1000 })).text()).resolves.toBe("ok"); expect(dial).toHaveBeenCalledTimes(2);
+    const excessive = new PinnedHttpTransport({ resolve: async () => Array.from({ length: 17 }, () => ({ address: "1.1.1.1", family: 4 })), dial: vi.fn() });
+    await expect(excessive.request(new URL("https://example.com/a"), { method: "GET", headers: {}, signal: new AbortController().signal, timeoutMs: 1000 })).rejects.toMatchObject({ code: "SECURE_TRANSPORT_BLOCKED" });
+  });
 });

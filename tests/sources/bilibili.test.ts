@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BilibiliConnector } from "../../src/sources/bilibili/connector.js";
+import { AppError } from "../../src/domain/errors.js";
 import { SafeProcessRunner, type ProcessRunner } from "../../src/sources/process-runner.js";
 
 const roots: string[] = [];
@@ -111,5 +112,15 @@ describe("Bilibili connector", () => {
     expect(vi.mocked(runner.run).mock.calls[0]?.[1]).toContain(publicMetadata.webpage_url);
     const unsafe = { request: async () => new Response(null, { status: 302, headers: { location: "https://evil.example/private" } }) };
     await expect(new BilibiliConnector({ runner, transport: unsafe }).inspect({ source: "https://b23.tv/unsafe", signal: new AbortController().signal })).rejects.toMatchObject({ code: "BILIBILI_URL_UNSAFE" });
+  });
+
+  it("surfaces staging cleanup failure instead of reporting acquisition success", async () => {
+    const dir = target(); const runner: ProcessRunner = { run: async (_command, args) => { if (args.includes("--dump-single-json")) return { code: 0, stdout: JSON.stringify(publicMetadata), stderr: "" }; writeFileSync(producedPath(args, "en.vtt"), "WEBVTT\ntext"); return { code: 0, stdout: "", stderr: "" }; } };
+    const connector = new BilibiliConnector({ runner, cleanupStage: async () => { throw new Error("private cleanup path"); } });
+    await expect(connector.acquire({ source: publicMetadata.webpage_url, signal: new AbortController().signal }, dir)).rejects.toMatchObject({ code: "BILIBILI_CLEANUP_FAILED", publicMessage: "Bilibili staging cleanup failed" });
+  });
+  it("leaves staging untouched when process-tree termination is unconfirmed", async () => {
+    const cleanupStage = vi.fn(async () => undefined); const runner: ProcessRunner = { run: async (_command, args) => { if (args.includes("--dump-single-json")) return { code: 0, stdout: JSON.stringify(publicMetadata), stderr: "" }; throw new AppError({ code: "PROCESS_TREE_TERMINATION_FAILED", retryable: false, publicMessage: "Process tree termination could not be confirmed" }); } };
+    await expect(new BilibiliConnector({ runner, cleanupStage }).acquire({ source: publicMetadata.webpage_url, signal: new AbortController().signal }, target())).rejects.toMatchObject({ code: "PROCESS_TREE_TERMINATION_FAILED" }); expect(cleanupStage).not.toHaveBeenCalled();
   });
 });
