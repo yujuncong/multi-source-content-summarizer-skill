@@ -49,4 +49,9 @@ describe("public web connector", () => {
     const connector = new WebConnector({ transport: fake(async () => { call += 1; return call === 1 ? new Response(body(), { status: 302, headers: { location: "https://example.com/final" } }) : new Response(body(), { status: 401, headers: { "content-type": "text/html" } }); }) });
     await expect(connector.inspect({ source: "https://example.com/start", signal: new AbortController().signal })).rejects.toMatchObject({ code: "WEB_POLICY_BLOCKED" }); expect(cancelled).toBe(2);
   });
+  it("maps caller abort during a trickling body to terminal WEB_ABORTED", async () => {
+    const controller = new AbortController(); const transport = new PinnedHttpTransport({ resolve: async () => [{ address: "93.184.216.34", family: 4 }], dial: async () => new Response(new ReadableStream({ start(stream) { stream.enqueue(new TextEncoder().encode("<html><article>")); } }), { headers: { "content-type": "text/html" } }) });
+    const pending = new WebConnector({ transport, timeoutMs: 1000 }).inspect({ source: "https://example.com/a", signal: controller.signal }); setTimeout(() => controller.abort(), 25);
+    await expect(pending).rejects.toMatchObject({ code: "WEB_ABORTED", retryable: false });
+  });
 });
