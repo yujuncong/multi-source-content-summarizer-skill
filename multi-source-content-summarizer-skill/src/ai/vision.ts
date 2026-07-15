@@ -7,8 +7,8 @@ import { assertNotAborted, withProviderRetry } from "./openai-client.js";
 
 interface ResponsesClient { responses: { create(body: Record<string, unknown>, options?: { signal?: AbortSignal; timeout?: number }): Promise<unknown> } }
 export interface VisionOptions { client: ResponsesClient; model: string; timeoutMs?: number; maxAttempts?: number }
-const visionSchema = z.object({ description: z.string().min(1), ocrText: z.string(), reason: z.array(z.string()) }).strict();
-const visionJsonSchema = { type: "object", additionalProperties: false, required: ["description", "ocrText", "reason"], properties: { description: { type: "string" }, ocrText: { type: "string" }, reason: { type: "array", items: { type: "string" } } } };
+const visionSchema = z.object({ description: z.string().min(1), ocrText: z.string(), reason: z.array(z.string().min(1)) }).strict();
+const visionJsonSchema = { type: "object", additionalProperties: false, required: ["description", "ocrText", "reason"], properties: { description: { type: "string", minLength: 1 }, ocrText: { type: "string" }, reason: { type: "array", items: { type: "string", minLength: 1 } } } };
 
 function timestampOf(name: string): number | undefined { const match = name.match(/(?:frame[-_])?(\d+)(?:ms)?\.(?:jpe?g|png|webp)$/i); if (!match) return undefined; const value = Number(match[1]); return Number.isSafeInteger(value) && value >= 0 ? value : undefined; }
 function mime(name: string): string { return name.toLowerCase().endsWith(".png") ? "image/png" : name.toLowerCase().endsWith(".webp") ? "image/webp" : "image/jpeg"; }

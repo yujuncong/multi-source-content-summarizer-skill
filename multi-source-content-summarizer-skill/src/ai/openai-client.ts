@@ -11,7 +11,7 @@ function safeBaseUrl(value: string): string {
   if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
     throw new AppError({ code: "AI_CONFIG_INVALID", retryable: false, publicMessage: "AI base URL must be a credential-free HTTPS URL" });
   }
-  return value.replace(/\/$/, "");
+  return value.replace(/\/+$/, "");
 }
 
 export function createConfiguredOpenAIClient(config: ProviderClientConfig): OpenAI {
@@ -55,7 +55,6 @@ function normalize(error: unknown): AppError {
 
 export async function withProviderRetry<T>(operation: () => Promise<T>, options: RetryOptions = {}): Promise<T> {
   const attempts = Math.max(1, options.maxAttempts ?? 3);
-  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const random = options.random ?? Math.random;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     assertNotAborted(options.signal);
@@ -63,15 +62,30 @@ export async function withProviderRetry<T>(operation: () => Promise<T>, options:
       assertNotAborted(options.signal);
       const normalized = normalize(error);
       if (!normalized.retryable || attempt === attempts) throw normalized;
-      const delay = sleep(Math.round(250 * 2 ** (attempt - 1) + random() * 250));
-      if (!options.signal) await delay;
-      else await new Promise<void>((resolve, reject) => {
-        const cancelled = () => reject(new AppError({ code: "AI_CANCELLED", retryable: false, publicMessage: "AI operation was cancelled" }));
-        options.signal!.addEventListener("abort", cancelled, { once: true });
-        delay.then(resolve, reject).finally(() => options.signal!.removeEventListener("abort", cancelled));
-      });
+      await waitForRetry(Math.round(250 * 2 ** (attempt - 1) + random() * 250), options);
       assertNotAborted(options.signal);
     }
   }
   throw new AppError({ code: "AI_PROVIDER_FAILED", retryable: false, publicMessage: "AI provider request failed" });
 }
+
+async function waitForRetry(ms: number, options: RetryOptions): Promise<void> {
+  if (options.sleep) {
+    const delay = options.sleep(ms);
+    if (!options.signal) return delay;
+    return new Promise<void>((resolve, reject) => {
+      const cancelled = () => { cleanup(); reject(cancelledError()); };
+      const cleanup = () => options.signal!.removeEventListener("abort", cancelled);
+      options.signal!.addEventListener("abort", cancelled, { once: true });
+      delay.then((value) => { cleanup(); resolve(value); }, (error) => { cleanup(); reject(error); });
+    });
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => { cleanup(); resolve(); }, ms);
+    const cancelled = () => { clearTimeout(timer); cleanup(); reject(cancelledError()); };
+    const cleanup = () => options.signal?.removeEventListener("abort", cancelled);
+    options.signal?.addEventListener("abort", cancelled, { once: true });
+  });
+}
+
+function cancelledError(): AppError { return new AppError({ code: "AI_CANCELLED", retryable: false, publicMessage: "AI operation was cancelled" }); }

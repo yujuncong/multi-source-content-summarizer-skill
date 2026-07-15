@@ -15,7 +15,7 @@ const grounded = (evidence = ev({ timestampMs: 0 })) => ({ abstract: "x", abstra
 
 describe("AI providers", () => {
   it("builds independent OpenAI-compatible clients without exposing keys", () => {
-    const client = createConfiguredOpenAIClient({ apiKey: "sk-do-not-print", baseUrl: "https://ai.example.test/v1" });
+    const client = createConfiguredOpenAIClient({ apiKey: "sk-do-not-print", baseUrl: "https://ai.example.test/v1////" });
     expect((client as unknown as { baseURL: string }).baseURL).toBe("https://ai.example.test/v1");
     expect(JSON.stringify(client)).not.toContain("sk-do-not-print");
   });
@@ -137,7 +137,20 @@ describe("AI providers", () => {
     const evidence = schema.properties.abstractEvidence.items;
     expect(evidence.required).toEqual(["timestampMs", "framePath", "sourceQuote"]);
     expect(evidence.properties.sourceQuote.type).toEqual(["string", "null"]);
+    expect(evidence.properties.sourceQuote.minLength).toBe(1);
     expect(evidence.anyOf).toHaveLength(3);
+    expect(schema.properties.abstract.minLength).toBe(1);
+    expect(schema.properties.sections.items.properties.title.minLength).toBe(1);
+    expect(schema.properties.cards.items.properties.slug.pattern).toBe("^[a-z0-9]+(?:-[a-z0-9]+)*$");
+  });
+
+  it("puts vision non-empty string constraints in the API schema", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "mscs-vision-schema-")); await writeFile(path.join(dir, "frame-1.jpg"), "x");
+    const create = vi.fn().mockResolvedValue({ output_text: JSON.stringify({ description: "x", ocrText: "", reason: ["x"] }) });
+    await createVisionProvider({ client: { responses: { create } }, model: "m" }).analyze({ mediaPath: "x", targetDir: dir, signal: new AbortController().signal });
+    const schema = create.mock.calls[0]?.[0].text.format.schema;
+    expect(schema.properties.description.minLength).toBe(1);
+    expect(schema.properties.reason.items.minLength).toBe(1);
   });
 
   it("bounds source text and transcript requests and keeps raw input out of final merges", async () => {
@@ -158,6 +171,27 @@ describe("AI providers", () => {
     const operation = vi.fn().mockRejectedValue({ status: 500 });
     await expect(withProviderRetry(operation, { maxAttempts: 3, sleep, signal: controller.signal })).rejects.toMatchObject({ code: "AI_CANCELLED", retryable: false });
     expect(operation).toHaveBeenCalledOnce();
+  });
+
+  it("clears the default backoff timer when cancellation occurs", async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const promise = withProviderRetry(async () => { throw { status: 500 }; }, { signal: controller.signal });
+      const assertion = expect(promise).rejects.toMatchObject({ code: "AI_CANCELLED" });
+      await Promise.resolve(); await Promise.resolve();
+      expect(vi.getTimerCount()).toBe(1);
+      controller.abort();
+      await assertion;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("rejects an over-budget frame path instead of truncating its evidence identity", async () => {
+    const create = vi.fn();
+    const provider = createSummaryProvider({ client: { responses: { create } }, model: "m", maxInputChars: 500 });
+    await expect(provider.summarize({ source, transcript: [], sourceText: undefined, frames: [{ timestampMs: 1, path: `C:/${"p".repeat(800)}.jpg`, score: 1, ocrText: "x", reason: ["x"] }], signal: new AbortController().signal })).rejects.toMatchObject({ code: "AI_EVIDENCE_PATH_TOO_LONG", retryable: false });
+    expect(create).not.toHaveBeenCalled();
   });
 
   it("normalizes SDK wrapped cancellation errors", async () => {
