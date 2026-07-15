@@ -1,4 +1,5 @@
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,7 +9,9 @@ import { SafeProcessRunner, type ProcessRunner } from "../../src/sources/process
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 function target(): string { const root = mkdtempSync(path.join(tmpdir(), "mscs-bili-")); roots.push(root); const dir = path.join(root, "job"); mkdirSync(dir); return dir; }
-const publicMetadata = { id: "BV1abc", title: "Public lesson", uploader: "Teacher", webpage_url: "https://www.bilibili.com/video/BV1abc", duration: 60, filesize_approx: 1024, availability: "public", subtitles: { en: [{ url: "https://example.invalid/sub.vtt", ext: "vtt" }] } };
+const ID = "BV1Q541167Qg";
+const publicMetadata = { id: ID, title: "Public lesson", uploader: "Teacher", webpage_url: `https://www.bilibili.com/video/${ID}`, duration: 60, filesize_approx: 1024, availability: "public", subtitles: { en: [{ url: "https://example.invalid/sub.vtt", ext: "vtt" }] } };
+function producedPath(args: readonly string[], extension: string): string { const index = args.indexOf("--output"); return args[index + 1]!.replace("%(ext)s", extension); }
 
 describe("Bilibili connector", () => {
   it("passes URL-like arguments literally without invoking a shell", async () => {
@@ -20,11 +23,11 @@ describe("Bilibili connector", () => {
     const dir = target();
     const runner: ProcessRunner = { run: vi.fn(async (_command, args) => {
       if (args.includes("--dump-single-json")) return { code: 0, stdout: JSON.stringify(publicMetadata), stderr: "" };
-      writeFileSync(path.join(dir, "BV1abc.en.vtt"), "WEBVTT\n\n00:00.000 --> 00:01.000\nHello");
+      writeFileSync(producedPath(args, "en.vtt"), "WEBVTT\n\n00:00.000 --> 00:01.000\nHello");
       return { code: 0, stdout: "", stderr: "" };
     }) };
     const connector = new BilibiliConnector({ runner });
-    const result = await connector.acquire({ source: "https://www.bilibili.com/video/BV1abc", signal: new AbortController().signal }, dir);
+    const result = await connector.acquire({ source: `https://www.bilibili.com/video/${ID}`, signal: new AbortController().signal }, dir);
     expect(result.text).toContain("Hello");
     expect(result.files).toHaveLength(1);
     expect(readFileSync(result.files[0]!, "utf8")).toContain("WEBVTT");
@@ -36,36 +39,43 @@ describe("Bilibili connector", () => {
 
   it("downloads media only after public metadata permission and expected-size checks", async () => {
     const dir = target(); const calls: string[][] = [];
-    const runner: ProcessRunner = { run: async (_command, args) => { calls.push(args); if (args.includes("--dump-single-json")) return { code: 0, stdout: JSON.stringify({ ...publicMetadata, subtitles: {}, automatic_captions: {} }), stderr: "" }; writeFileSync(path.join(dir, "BV1abc.mp4.partial"), "video"); return { code: 0, stdout: "", stderr: "" }; } };
+    const runner: ProcessRunner = { run: async (_command, args) => { calls.push(args); if (args.includes("--dump-single-json")) return { code: 0, stdout: JSON.stringify({ ...publicMetadata, subtitles: {}, automatic_captions: {} }), stderr: "" }; writeFileSync(producedPath(args, "mp4"), "video"); return { code: 0, stdout: "", stderr: "" }; } };
     const connector = new BilibiliConnector({ runner, maxMediaBytes: 2048 });
-    const result = await connector.acquire({ source: "https://bilibili.com/video/BV1abc", signal: new AbortController().signal }, dir);
-    expect(calls[1]).toEqual(expect.arrayContaining(["--max-filesize", "2048", "--no-part"]));
-    expect(result.files[0]).toMatch(/BV1abc\.mp4$/);
+    const result = await connector.acquire({ source: `https://bilibili.com/video/${ID}`, signal: new AbortController().signal }, dir);
+    expect(calls[1]).toEqual(expect.arrayContaining(["--max-filesize", "2048", "--no-part", "--no-overwrites"]));
+    expect(result.files[0]).toMatch(/bili-[a-f0-9]{24}\.mp4$/);
     expect(readFileSync(result.files[0]!, "utf8")).toBe("video");
   });
 
   it("rejects oversized subtitle and implausible media artifacts produced by yt-dlp", async () => {
     const subtitleDir = target();
-    const subtitleRunner: ProcessRunner = { run: async (_command, args) => { if (args.includes("--dump-single-json")) return { code: 0, stdout: JSON.stringify(publicMetadata), stderr: "" }; writeFileSync(path.join(subtitleDir, "BV1abc.en.vtt"), "x".repeat(1001)); return { code: 0, stdout: "", stderr: "" }; } };
-    await expect(new BilibiliConnector({ runner: subtitleRunner, maxMetadataBytes: 1000 }).acquire({ source: publicMetadata.webpage_url, signal: new AbortController().signal }, subtitleDir)).rejects.toMatchObject({ code: "BILIBILI_ACQUIRE_FAILED" });
+    const subtitleRunner: ProcessRunner = { run: async (_command, args) => { if (args.includes("--dump-single-json")) return { code: 0, stdout: JSON.stringify(publicMetadata), stderr: "" }; writeFileSync(producedPath(args, "en.vtt"), "x".repeat(1001)); return { code: 0, stdout: "", stderr: "" }; } };
+    await expect(new BilibiliConnector({ runner: subtitleRunner, maxMetadataBytes: 1000 }).acquire({ source: publicMetadata.webpage_url, signal: new AbortController().signal }, subtitleDir)).rejects.toMatchObject({ code: "BILIBILI_SIZE_UNVERIFIED" });
     const mediaDir = target();
-    const mediaRunner: ProcessRunner = { run: async (_command, args) => { if (args.includes("--dump-single-json")) return { code: 0, stdout: JSON.stringify({ ...publicMetadata, filesize_approx: undefined, filesize: 5, subtitles: {} }), stderr: "" }; writeFileSync(path.join(mediaDir, "BV1abc.mp4.partial"), "far-too-large"); return { code: 0, stdout: "", stderr: "" }; } };
+    const mediaRunner: ProcessRunner = { run: async (_command, args) => { if (args.includes("--dump-single-json")) return { code: 0, stdout: JSON.stringify({ ...publicMetadata, filesize_approx: 5, subtitles: {} }), stderr: "" }; writeFileSync(producedPath(args, "mp4"), "x".repeat(101)); return { code: 0, stdout: "", stderr: "" }; } };
     await expect(new BilibiliConnector({ runner: mediaRunner, maxMediaBytes: 100 }).acquire({ source: publicMetadata.webpage_url, signal: new AbortController().signal }, mediaDir)).rejects.toMatchObject({ code: "BILIBILI_SIZE_UNVERIFIED" });
   });
 
   it("never adopts a pre-existing partial file when yt-dlp produces nothing", async () => {
-    const dir = target(); writeFileSync(path.join(dir, "BV1abc.mp4.partial"), "attacker");
+    const dir = target(); writeFileSync(path.join(dir, "attacker.mp4"), "attacker");
     const runner: ProcessRunner = { run: async (_command, args) => ({ code: 0, stdout: args.includes("--dump-single-json") ? JSON.stringify({ ...publicMetadata, subtitles: {}, filesize: 8 }) : "", stderr: "" }) };
     await expect(new BilibiliConnector({ runner }).acquire({ source: publicMetadata.webpage_url, signal: new AbortController().signal }, dir)).rejects.toMatchObject({ code: "BILIBILI_ACQUIRE_FAILED" });
-    expect(readFileSync(path.join(dir, "BV1abc.mp4.partial"), "utf8")).toBe("attacker");
+    expect(readFileSync(path.join(dir, "attacker.mp4"), "utf8")).toBe("attacker");
+  });
+
+  it("publishes from staging without replacing an existing final artifact", async () => {
+    const dir = target(); const slug = `bili-${createHash("sha256").update(ID).digest("hex").slice(0, 24)}`; writeFileSync(path.join(dir, `${slug}.mp4`), "owner");
+    const runner: ProcessRunner = { run: async (_command, args) => { if (args.includes("--dump-single-json")) return { code: 0, stdout: JSON.stringify({ ...publicMetadata, subtitles: {} }), stderr: "" }; writeFileSync(producedPath(args, "mp4"), "video"); return { code: 0, stdout: "", stderr: "" }; } };
+    await expect(new BilibiliConnector({ runner }).acquire({ source: publicMetadata.webpage_url, signal: new AbortController().signal }, dir)).rejects.toMatchObject({ code: "BILIBILI_PATH_UNSAFE" });
+    expect(readFileSync(path.join(dir, `${slug}.mp4`), "utf8")).toBe("owner"); expect(readdirSync(dir)).toEqual([`${slug}.mp4`]);
   });
 
   it("cleans only newly-created owned artifacts after yt-dlp failure", async () => {
     const dir = target(); writeFileSync(path.join(dir, "keep.txt"), "keep");
-    const runner: ProcessRunner = { run: async (_command, args) => { if (args.includes("--dump-single-json")) return { code: 0, stdout: JSON.stringify({ ...publicMetadata, subtitles: {}, filesize: 5 }), stderr: "" }; writeFileSync(path.join(dir, "BV1abc.mp4.partial"), "part"); return { code: 1, stdout: "", stderr: "network failed" }; } };
+    const runner: ProcessRunner = { run: async (_command, args) => { if (args.includes("--dump-single-json")) return { code: 0, stdout: JSON.stringify({ ...publicMetadata, subtitles: {}, filesize: 5 }), stderr: "" }; writeFileSync(producedPath(args, "mp4"), "part"); return { code: 1, stdout: "", stderr: "network failed" }; } };
     await expect(new BilibiliConnector({ runner }).acquire({ source: publicMetadata.webpage_url, signal: new AbortController().signal }, dir)).rejects.toMatchObject({ code: "BILIBILI_ACQUIRE_FAILED" });
     expect(readFileSync(path.join(dir, "keep.txt"), "utf8")).toBe("keep");
-    expect(() => readFileSync(path.join(dir, "BV1abc.mp4.partial"))).toThrow();
+    expect(readdirSync(dir)).toEqual(["keep.txt"]);
   });
 
   it("rejects login, paid, DRM, CAPTCHA, unsafe URLs and implicit cookies as terminal policy failures", async () => {
@@ -83,5 +93,23 @@ describe("Bilibili connector", () => {
     await expect(new BilibiliConnector({ runner: captchaPage }).inspect({ source: publicMetadata.webpage_url, signal: new AbortController().signal })).rejects.toMatchObject({ code: "BILIBILI_POLICY_BLOCKED", retryable: false, publicMessage: "Bilibili content requires interactive access" });
     expect(() => new BilibiliConnector({ runner: captcha, cookiesFile: "cookies.txt" })).toThrow(expect.objectContaining({ code: "BILIBILI_CONFIG_INVALID" }));
     await expect(new BilibiliConnector({ runner: captcha }).inspect({ source: "https://evil.example/video/BV1", signal: new AbortController().signal })).rejects.toMatchObject({ code: "BILIBILI_URL_UNSAFE" });
+    const chineseLogin: ProcessRunner = { run: async () => ({ code: 1, stdout: "", stderr: "请先登录后继续，触发人机验证 private-token" }) };
+    await expect(new BilibiliConnector({ runner: chineseLogin }).inspect({ source: publicMetadata.webpage_url, signal: new AbortController().signal })).rejects.toMatchObject({ code: "BILIBILI_POLICY_BLOCKED", retryable: false });
+  });
+
+  it("rejects malicious metadata IDs before deriving any filesystem path", async () => {
+    const dir = target(); const runner: ProcessRunner = { run: async () => ({ code: 0, stdout: JSON.stringify({ ...publicMetadata, id: "../escape" }), stderr: "" }) };
+    await expect(new BilibiliConnector({ runner }).acquire({ source: publicMetadata.webpage_url, signal: new AbortController().signal }, dir)).rejects.toMatchObject({ code: "BILIBILI_RESPONSE_INVALID" });
+    expect(() => readFileSync(path.resolve(dir, "..", "escape"))).toThrow();
+  });
+
+  it("expands b23 only through the pinned transport and revalidates the destination", async () => {
+    const transport = { request: vi.fn(async () => new Response(null, { status: 302, headers: { location: publicMetadata.webpage_url } })) };
+    const runner: ProcessRunner = { run: vi.fn(async () => ({ code: 0, stdout: JSON.stringify(publicMetadata), stderr: "" })) };
+    await new BilibiliConnector({ runner, transport }).inspect({ source: "https://b23.tv/safe", signal: new AbortController().signal });
+    expect(transport.request).toHaveBeenCalledWith(expect.objectContaining({ hostname: "b23.tv" }), expect.objectContaining({ method: "HEAD" }));
+    expect(vi.mocked(runner.run).mock.calls[0]?.[1]).toContain(publicMetadata.webpage_url);
+    const unsafe = { request: async () => new Response(null, { status: 302, headers: { location: "https://evil.example/private" } }) };
+    await expect(new BilibiliConnector({ runner, transport: unsafe }).inspect({ source: "https://b23.tv/unsafe", signal: new AbortController().signal })).rejects.toMatchObject({ code: "BILIBILI_URL_UNSAFE" });
   });
 });

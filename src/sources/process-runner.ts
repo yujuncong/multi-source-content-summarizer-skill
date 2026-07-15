@@ -18,9 +18,9 @@ export class SafeProcessRunner implements ProcessRunner {
       const finish = (error?: AppError, result?: ProcessResult) => { if (settled) return; settled = true; if (timer) clearTimeout(timer); options.signal.removeEventListener("abort", abort); if (error) reject(error); else resolve(result!); };
       const terminate = (error: AppError) => { child.kill("SIGKILL"); finish(error); };
       const abort = () => terminate(processError("PROCESS_ABORTED", "Process was cancelled"));
-      const collect = (chunks: Buffer[]) => (chunk: Buffer) => { bytes += chunk.length; if (bytes > maxOutputBytes) terminate(processError("PROCESS_OUTPUT_LIMIT", "Process output exceeded its safety limit")); else chunks.push(Buffer.from(chunk)); };
+      const collect = (chunks: Buffer[]) => (chunk: Buffer) => { if (settled) return; bytes += chunk.length; if (bytes > maxOutputBytes) { terminate(processError("PROCESS_OUTPUT_LIMIT", "Process output exceeded its safety limit")); return; } chunks.push(Buffer.from(chunk)); };
       child.stdout.on("data", collect(stdout)); child.stderr.on("data", collect(stderr)); child.once("error", () => finish(processError("PROCESS_START_FAILED", "External process could not be started"))); child.once("close", (code) => finish(undefined, { code: code ?? -1, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") }));
-      options.signal.addEventListener("abort", abort, { once: true }); timer = setTimeout(() => terminate(processError("PROCESS_TIMEOUT", "External process timed out", true)), timeoutMs); timer.unref();
+      options.signal.addEventListener("abort", abort, { once: true }); if (options.signal.aborted) { abort(); return; } timer = setTimeout(() => terminate(processError("PROCESS_TIMEOUT", "External process timed out", true)), timeoutMs); timer.unref();
     });
   }
 }
