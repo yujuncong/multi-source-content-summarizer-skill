@@ -19,6 +19,11 @@ export interface JobRecord {
   checkpoint: JobState | null;
   error: unknown;
   claimedAt: string | null;
+  attempts: number;
+  nextAttemptAt: string | null;
+  failedAt: string | null;
+  expiresAt: string | null;
+  publishingVerified: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -26,7 +31,13 @@ export interface JobRecord {
 export interface ListJobsOptions {
   state?: JobState;
   limit?: number;
+  offset?: number;
 }
+
+export interface ArtifactRecord { id: string; jobId: string; kind: string; path: string; metadata: unknown; createdAt: string }
+export interface JobEventRecord { from: JobState; to: JobState; createdAt: string }
+export interface ClaimOptions { workerId: string; leaseMs?: number; now?: Date }
+export interface FailureOptions { maxAttempts: number; delayMs: number; now?: Date }
 
 export interface DigestRecord {
   id: string;
@@ -48,6 +59,11 @@ interface JobRow {
   checkpoint_state: JobState | null;
   error_json: string | null;
   claimed_at: string | null;
+  attempts: number;
+  next_attempt_at: string | null;
+  failed_at: string | null;
+  expires_at: string | null;
+  publishing_verified: number;
   created_at: string;
   updated_at: string;
 }
@@ -61,6 +77,11 @@ function toJob(row: JobRow): JobRecord {
     checkpoint: row.checkpoint_state,
     error: row.error_json === null ? null : (JSON.parse(row.error_json) as unknown),
     claimedAt: row.claimed_at,
+    attempts: row.attempts,
+    nextAttemptAt: row.next_attempt_at,
+    failedAt: row.failed_at,
+    expiresAt: row.expires_at,
+    publishingVerified: row.publishing_verified === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -159,12 +180,14 @@ export class JobRepository {
   list(options: ListJobsOptions = {}): JobRecord[] {
     const limit = options.limit ?? 100;
     if (!Number.isInteger(limit) || limit < 1) throw new RangeError("limit must be a positive integer");
+    const offset = options.offset ?? 0;
+    if (!Number.isInteger(offset) || offset < 0) throw new RangeError("offset must be a non-negative integer");
 
     const rows = options.state
       ? (this.database
-          .prepare("SELECT * FROM jobs WHERE state = ? ORDER BY created_at, rowid LIMIT ?")
-          .all(options.state, limit) as JobRow[])
-      : (this.database.prepare("SELECT * FROM jobs ORDER BY created_at, rowid LIMIT ?").all(limit) as JobRow[]);
+          .prepare("SELECT * FROM jobs WHERE state = ? ORDER BY created_at, rowid LIMIT ? OFFSET ?")
+          .all(options.state, limit, offset) as JobRow[])
+      : (this.database.prepare("SELECT * FROM jobs ORDER BY created_at, rowid LIMIT ? OFFSET ?").all(limit, offset) as JobRow[]);
     return rows.map(toJob);
   }
 
@@ -176,27 +199,45 @@ export class JobRepository {
     return this.transitionWithError(id, "failed", serializeError(error));
   }
 
-  claimNext(): JobRecord | undefined {
+  recordFailure(id: string, error: AppError, options: FailureOptions): JobRecord {
+    const run = this.database.transaction(() => {
+      const current = this.requireJob(id);
+      assertTransition(current.state, "failed", current.checkpoint_state ?? undefined);
+      const now = options.now ?? new Date(); const failedAt = now.toISOString(); const attempts = current.attempts + 1;
+      const nextAttemptAt = error.retryable && attempts < options.maxAttempts ? new Date(now.getTime() + options.delayMs).toISOString() : null;
+      const expiresAt = new Date(now.getTime() + 86_400_000).toISOString();
+      this.database.prepare(`UPDATE jobs SET state = 'failed', checkpoint_state = ?, error_json = ?, attempts = ?, next_attempt_at = ?, failed_at = ?, expires_at = ?, worker_token = NULL, lease_until = NULL, updated_at = ? WHERE id = ?`)
+        .run(current.state, serializeError(error), attempts, nextAttemptAt, failedAt, expiresAt, failedAt, id);
+      this.appendEvent(id, current.state, "failed", serializeError(error), failedAt);
+      return this.requireJob(id);
+    });
+    return toJob(run());
+  }
+
+  claimNext(options: ClaimOptions = { workerId: "legacy-worker" }): JobRecord | undefined {
     this.database.exec("BEGIN IMMEDIATE");
     try {
+      const nowDate = options.now ?? new Date(); const now = nowDate.toISOString(); const leaseUntil = new Date(nowDate.getTime() + (options.leaseMs ?? 60_000)).toISOString();
       const row = this.database
-        .prepare("SELECT * FROM jobs WHERE state = 'queued' ORDER BY created_at, rowid LIMIT 1")
-        .get() as JobRow | undefined;
+        .prepare(`SELECT * FROM jobs WHERE
+          state = 'queued'
+          OR (state IN ('acquiring','transcribing','analyzing','summarizing','publishing') AND (lease_until IS NULL OR lease_until <= ?))
+          OR (state = 'failed' AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?)
+          ORDER BY created_at, rowid LIMIT 1`)
+        .get(now, now) as JobRow | undefined;
       if (!row) {
         this.database.exec("COMMIT");
         return undefined;
       }
 
-      assertTransition(row.state, "acquiring", row.checkpoint_state ?? undefined);
-      const now = new Date().toISOString();
-      this.database
-        .prepare(
-          `UPDATE jobs
-           SET state = 'acquiring', checkpoint_state = 'acquiring', claimed_at = ?, error_json = NULL, updated_at = ?
-           WHERE id = ? AND state = 'queued'`,
-        )
-        .run(now, now, row.id);
-      this.appendEvent(row.id, row.state, "acquiring", null, now);
+      const resumed = row.state === "failed" ? row.checkpoint_state : row.state === "queued" ? "acquiring" : row.state;
+      if (!resumed) throw new AppError({ code: "JOB_STATE_INVALID", retryable: false, publicMessage: "Job checkpoint is invalid" });
+      if (row.state === "queued" || row.state === "failed") {
+        assertTransition(row.state, resumed, row.checkpoint_state ?? undefined);
+        this.appendEvent(row.id, row.state, resumed, null, now);
+      }
+      this.database.prepare(`UPDATE jobs SET state = ?, checkpoint_state = ?, claimed_at = ?, error_json = NULL, worker_token = ?, lease_until = ?, next_attempt_at = NULL, updated_at = ? WHERE id = ?`)
+        .run(resumed, resumed, now, options.workerId, leaseUntil, now, row.id);
       const claimed = this.requireJob(row.id);
       this.database.exec("COMMIT");
       return toJob(claimed);
@@ -204,6 +245,56 @@ export class JobRepository {
       if (this.database.inTransaction) this.database.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  releaseClaim(id: string, workerId: string): void {
+    this.database.prepare("UPDATE jobs SET worker_token = NULL, lease_until = NULL WHERE id = ? AND worker_token = ?").run(id, workerId);
+  }
+
+  renewClaim(id: string, workerId: string, leaseMs: number, now: Date = new Date()): boolean {
+    const leaseUntil = new Date(now.getTime() + leaseMs).toISOString();
+    const result = this.database.prepare(`UPDATE jobs SET lease_until = ? WHERE id = ? AND worker_token = ? AND state IN ('acquiring','transcribing','analyzing','summarizing','publishing')`).run(leaseUntil, id, workerId);
+    return result.changes === 1;
+  }
+
+  cancel(id: string): JobRecord { return this.transitionWithError(id, "cancelled", null); }
+
+  markPublishingVerified(id: string): void { this.database.prepare("UPDATE jobs SET publishing_verified = 1, updated_at = ? WHERE id = ?").run(new Date().toISOString(), id); }
+
+  putArtifact(jobId: string, kind: string, artifactPath: string, metadata: unknown): ArtifactRecord {
+    const existing = this.getArtifact(jobId, kind); if (existing) return existing;
+    const id = randomUUID(); const now = new Date().toISOString();
+    this.database.prepare("INSERT INTO artifacts (id, job_id, kind, path, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(id, jobId, kind, artifactPath, JSON.stringify(metadata), now);
+    return this.getArtifact(jobId, kind)!;
+  }
+
+  getArtifact(jobId: string, kind: string): ArtifactRecord | undefined {
+    const row = this.database.prepare("SELECT * FROM artifacts WHERE job_id = ? AND kind = ?").get(jobId, kind) as { id: string; job_id: string; kind: string; path: string; metadata_json: string; created_at: string } | undefined;
+    return row ? { id: row.id, jobId: row.job_id, kind: row.kind, path: row.path, metadata: JSON.parse(row.metadata_json), createdAt: row.created_at } : undefined;
+  }
+
+  listArtifacts(jobId: string): ArtifactRecord[] {
+    return (this.database.prepare("SELECT * FROM artifacts WHERE job_id = ? ORDER BY rowid").all(jobId) as Array<{ id: string; job_id: string; kind: string; path: string; metadata_json: string; created_at: string }>).map((row) => ({ id: row.id, jobId: row.job_id, kind: row.kind, path: row.path, metadata: JSON.parse(row.metadata_json), createdAt: row.created_at }));
+  }
+
+  listEvents(jobId: string): JobEventRecord[] {
+    return (this.database.prepare("SELECT from_state, to_state, created_at FROM job_events WHERE job_id = ? ORDER BY id").all(jobId) as Array<{ from_state: JobState; to_state: JobState; created_at: string }>).map((row) => ({ from: row.from_state, to: row.to_state, createdAt: row.created_at }));
+  }
+
+  getCleanupJob(jobId: string): { state: string; publishingVerified: boolean; failedAt: string | null; expiresAt: string | null } | undefined {
+    const job = this.get(jobId); return job ? { state: job.state, publishingVerified: job.publishingVerified, failedAt: job.failedAt, expiresAt: job.expiresAt } : undefined;
+  }
+
+  setFailedCacheExpiry(jobId: string, expiresAt: string): void {
+    this.database.prepare("UPDATE jobs SET expires_at = ?, updated_at = ? WHERE id = ? AND state = 'failed'").run(expiresAt, new Date().toISOString(), jobId);
+  }
+
+  retry(id: string): JobRecord {
+    const job = this.get(id); if (!job) throw new AppError({ code: "JOB_NOT_FOUND", retryable: false, publicMessage: "Job was not found" });
+    const error = job.error as { retryable?: unknown } | null;
+    if (job.state !== "failed" || error?.retryable !== true || !job.checkpoint || !job.nextAttemptAt) throw new AppError({ code: "JOB_NOT_RETRYABLE", retryable: false, publicMessage: "Job cannot be retried" });
+    this.database.prepare("UPDATE jobs SET next_attempt_at = ?, updated_at = ? WHERE id = ?").run(new Date(0).toISOString(), new Date().toISOString(), id);
+    return this.get(id)!;
   }
 
   markDigestSent(digestDate: string): DigestRecord {
@@ -232,10 +323,10 @@ export class JobRepository {
       this.database
         .prepare(
           `UPDATE jobs
-           SET state = ?, checkpoint_state = ?, error_json = ?, updated_at = ?
+           SET state = ?, checkpoint_state = ?, error_json = ?, worker_token = CASE WHEN ? IN ('completed','cancelled','failed') THEN NULL ELSE worker_token END, lease_until = CASE WHEN ? IN ('completed','cancelled','failed') THEN NULL ELSE lease_until END, updated_at = ?
            WHERE id = ?`,
         )
-        .run(to, checkpoint, errorJson, now, id);
+        .run(to, checkpoint, errorJson, to, to, now, id);
       this.appendEvent(id, current.state, to, errorJson, now);
       return this.requireJob(id);
     });

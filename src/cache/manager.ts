@@ -83,6 +83,7 @@ export class CacheManager {
       for (const artifact of this.options.repository.listArtifacts(jobId)) {
         const artifactPath = path.resolve(artifact.path);
         if (!isNestedOrEqual(artifactPath, lexicalJob)) throw new AppError({ code: "CACHE_PATH_ESCAPE", retryable: false, publicMessage: "Registered artifact is outside the owned job directory" });
+        if (pathKey(artifactPath) === pathKey(lexicalJob)) continue;
         if (retained.has(pathKey(artifactPath))) continue;
         let stats;
         try { stats = await lstat(artifactPath); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
