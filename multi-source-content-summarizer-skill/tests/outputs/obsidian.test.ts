@@ -78,6 +78,17 @@ describe("Obsidian output", () => {
     expect(second).toEqual(first); expect(readFileSync(second.retainedAttachments[0]!)).toEqual(bytes);
   });
 
+  it("does not rebuild the trusted attachment baseline from an earlier mutable target", async () => {
+    const value = fixture(); const firstBytes = Buffer.from([0xff, 0xd8, 0x00, 0x80]); const secondBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xfe]);
+    writeFileSync(value.frame, firstBytes); const second = path.join(path.dirname(value.frame), "second.png"); writeFileSync(second, secondBytes);
+    value.summary.sections.push({ title: "Second frame", body: "Second body", evidence: [{ timestampMs: 2_000, framePath: second }] });
+    const firstHash = createHash("sha256").update(firstBytes).digest("hex"); let validations = 0;
+    const adapter = createObsidianOutputAdapter({ vaultPath: value.vault, raceHook: async (phase) => {
+      if (phase === "afterAttachmentValidation" && ++validations === 2) writeFileSync(path.join(value.vault, "attachments", `evidence-${firstHash.slice(0, 12)}.jpg`), "tampered-after-first-copy");
+    } });
+    await expect(adapter.publish({ source: value.source, summary: value.summary, signal: new AbortController().signal }, { versionHash: "two-frames" })).rejects.toMatchObject({ code: "OBSIDIAN_CONTENT_CHANGED" });
+  });
+
   it("keeps every staging artifact strictly under _staging", async () => {
     const value = fixture();
     const receipt = await createObsidianOutputAdapter({ vaultPath: value.vault, staging: true }).publish(

@@ -12,6 +12,7 @@ import { renderCardNote, renderSourceNote } from "./templates.js";
 interface Identity { dev: number; ino: number }
 interface BoundDirectory { path: string; real: string; identity: Identity }
 interface PublicationLayout { root: BoundDirectory; sources: BoundDirectory; cards: BoundDirectory; attachments: BoundDirectory }
+interface CopiedAttachment { target: string; sourceHash: string }
 export type ObsidianRacePhase = "afterVaultValidation" | "afterAttachmentValidation" | "beforeNoteRename" | "beforeVerification";
 export interface ObsidianOutputOptions { vaultPath: string; staging?: boolean; raceHook?: (phase: ObsidianRacePhase, target: string) => void | Promise<void> }
 
@@ -61,9 +62,10 @@ class ObsidianOutputAdapter implements OutputAdapter {
     const cardTargetBySlug = new Map(input.summary.cards.map((card) => [safeCardSlug(card.slug), `Cards/${sourceStem}--${card.slug}`]));
     const cardFiles = input.summary.cards.map((card) => path.join(cardsDir, `${sourceStem}--${card.slug}.md`));
     const framePaths = [...new Set(evidence.flatMap((item) => item.framePath ? [item.framePath] : []))];
-    const attachmentBySource = new Map<string, string>(); const retainedAttachments: string[] = [];
+    const attachmentBySource = new Map<string, string>(); const retainedAttachments: string[] = []; const expectedAttachments = new Map<string, string>();
     for (const frame of framePaths) {
-      abort(input.signal); const copied = await this.copyVerifiedAttachment(frame, attachments); attachmentBySource.set(frame, `attachments/${path.basename(copied)}`); if (!retainedAttachments.includes(copied)) retainedAttachments.push(copied);
+      abort(input.signal); const copied = await this.copyVerifiedAttachment(frame, attachments); attachmentBySource.set(frame, `attachments/${path.basename(copied.target)}`);
+      expectedAttachments.set(copied.target, copied.sourceHash); if (!retainedAttachments.includes(copied.target)) retainedAttachments.push(copied.target);
     }
     const links = supportedBidirectionalLinks(input.summary.cards);
     const renderContext = { source: safeSource, summary: input.summary, versionHash: context.versionHash, sourceStem, attachmentBySource, cardTargetBySlug, ...(context.transcriptReference ? { transcriptReference: context.transcriptReference } : {}) };
@@ -71,7 +73,6 @@ class ObsidianOutputAdapter implements OutputAdapter {
     const cardTexts = input.summary.cards.map((card) => renderCardNote(card, renderContext, links.get(card.slug)!));
     const receipt = { sourceNote, cards: cardFiles, retainedAttachments, verified: true } satisfies PublishReceipt;
     const expectedNotes = new Map<string, string>([[sourceNote, digestText(sourceText)], ...cardFiles.map((file, index) => [file, digestText(cardTexts[index]!)] as const)]);
-    const expectedAttachments = new Map<string, string>(); for (const file of retainedAttachments) expectedAttachments.set(file, await hashFile(file));
     const existing = await this.readIfRegularText(sourceNote);
     if (existing && this.frontmatterVersion(existing) === context.versionHash) { await this.options.raceHook?.("beforeVerification", sourceNote); await this.verifyReceipt(receipt, root, layout, expectedNotes, expectedAttachments); return receipt; }
     for (let index = 0; index < cardFiles.length; index += 1) await this.atomicWrite(cardFiles[index]!, cardTexts[index]!, cardsDir, input.signal);
@@ -88,7 +89,7 @@ class ObsidianOutputAdapter implements OutputAdapter {
     return target;
   }
 
-  private async copyVerifiedAttachment(sourcePath: string, directory: string): Promise<string> {
+  private async copyVerifiedAttachment(sourcePath: string, directory: string): Promise<CopiedAttachment> {
     const source = path.resolve(sourcePath); let stats;
     try { stats = await lstat(source); } catch (cause) { throw new AppError({ code: "OBSIDIAN_ATTACHMENT_INVALID", retryable: false, publicMessage: "Evidence screenshot is unavailable", cause }); }
     const resolved = await realpath(source); if (!stats.isFile() || stats.isSymbolicLink() || !samePath(resolved, source)) this.unsafe("Evidence screenshot must be a real regular file");
@@ -96,13 +97,13 @@ class ObsidianOutputAdapter implements OutputAdapter {
     await this.assertIdentity(source, resolved, sourceIdentity); await this.assertSafeDirectory(directory);
     const extension = /^\.[A-Za-z0-9]{1,8}$/.test(path.extname(source)) ? path.extname(source).toLowerCase() : ".bin";
     const target = path.join(directory, `evidence-${hash.slice(0, 12)}${extension}`); const existing = await this.hashIfRegular(target);
-    if (existing !== undefined) { if (existing !== hash) this.unsafe("Existing attachment hash does not match its name"); return target; }
+    if (existing !== undefined) { if (existing !== hash) this.unsafe("Existing attachment hash does not match its name"); return { target, sourceHash: hash }; }
     const temporary = path.join(directory, `.${path.basename(target)}.${randomUUID()}.tmp`);
     try {
       await copyFile(source, temporary, constants.COPYFILE_EXCL); await this.assertIdentity(source, resolved, sourceIdentity);
       const tempStats = await lstat(temporary); if (!tempStats.isFile() || tempStats.isSymbolicLink() || await hashFile(temporary) !== hash) this.unsafe("Copied attachment failed identity verification");
       await this.assertSafeDirectory(directory); await rename(temporary, target);
-      if (await hashFile(target) !== hash) this.unsafe("Published attachment failed hash verification"); return target;
+      if (await hashFile(target) !== hash) this.unsafe("Published attachment failed hash verification"); return { target, sourceHash: hash };
     } finally { await unlink(temporary).catch(() => undefined); }
   }
 
