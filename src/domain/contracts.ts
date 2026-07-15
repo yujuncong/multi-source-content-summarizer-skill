@@ -22,6 +22,14 @@ export interface SourceDescriptor {
   canProcess: boolean;
   reason?: string;
   media: "video" | "audio" | "text" | "mixed";
+  version?: { hash?: string; etag?: string; modifiedAt?: string; sizeBytes?: number; id?: string };
+}
+
+export interface JobRequest {
+  summaryInstructions: string;
+  obsidian: { project: string; tags: string[] };
+  screenshots: { policy: "none" | "key" | "dense"; maxCount: number };
+  sourceVersionHint?: string;
 }
 
 export interface TranscriptSegment {

@@ -16,7 +16,7 @@ function parseSource(source: string): BaiduFileReference {
   throw failure("BAIDU_INPUT_INVALID", "Baidu source must use baidu:path: or baidu:file:");
 }
 function mediaType(file: BaiduFile): SourceDescriptor["media"] { const extension = path.posix.extname(file.name).toLowerCase(); if ([".mp3", ".wav", ".m4a", ".aac", ".flac"].includes(extension)) return "audio"; if ([".md", ".txt", ".pdf", ".docx"].includes(extension)) return "text"; return "video"; }
-function descriptor(file: BaiduFile): SourceDescriptor { return { kind: "baidu", contentId: String(file.fsId), title: file.name, canProcess: true, media: mediaType(file) }; }
+function descriptor(file: BaiduFile): SourceDescriptor { return { kind: "baidu", contentId: String(file.fsId), title: file.name, canProcess: true, media: mediaType(file), version: { id: String(file.fsId), sizeBytes: file.size, ...(file.md5 ? { hash: file.md5 } : {}) } }; }
 
 export class BaiduConnector implements SourceConnector {
   private readonly suffixes: readonly string[]; private readonly maxTextNoteBytes: number;

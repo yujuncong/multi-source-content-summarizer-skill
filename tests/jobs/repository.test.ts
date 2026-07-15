@@ -176,6 +176,16 @@ describe("JobRepository", () => {
     expect(first.sentAt).toMatch(/Z$/);
   });
 
+  it("transactionally resolves legacy duplicate artifact kinds before restoring uniqueness", () => {
+    const { database, path, repository } = createRepository(); const job = repository.create(fixtureJob());
+    database.exec("DROP INDEX artifacts_job_kind_unique");
+    database.prepare("INSERT INTO artifacts (id, job_id, kind, path, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?)").run("old", job.id, "transcript", "old-path", "{}", new Date(0).toISOString());
+    database.prepare("INSERT INTO artifacts (id, job_id, kind, path, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?)").run("new", job.id, "transcript", "new-path", "{}", new Date(1).toISOString());
+    database.close(); openDatabases.splice(openDatabases.indexOf(database), 1); const reopened = openDatabase(path); openDatabases.push(reopened);
+    expect(reopened.prepare("SELECT id, path FROM artifacts WHERE job_id = ? AND kind = ?").all(job.id, "transcript")).toEqual([{ id: "new", path: "new-path" }]);
+    expect(() => reopened.prepare("INSERT INTO artifacts (id, job_id, kind, path, metadata_json, created_at) VALUES ('again', ?, 'transcript', 'x', '{}', ?)").run(job.id, new Date().toISOString())).toThrow(/unique/i);
+  });
+
   it.each(["2026-7-15", "2026-07-15T00:00:00Z", "2026-02-29", "2026-13-01", "not-a-date"])(
     "rejects invalid digest date %s",
     (digestDate) => {

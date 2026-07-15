@@ -2,19 +2,25 @@ import { randomUUID } from "node:crypto";
 
 import type Database from "better-sqlite3";
 
-import type { JobState, SourceDescriptor } from "../domain/contracts.js";
+import type { JobRequest, JobState, SourceDescriptor } from "../domain/contracts.js";
 import { AppError } from "../domain/errors.js";
 import { assertTransition } from "./state-machine.js";
 
 export interface CreateJobInput {
   sourceKey: string;
   source: SourceDescriptor;
+  request?: JobRequest;
+  sourceVersion?: string;
+  versionHash?: string;
 }
 
 export interface JobRecord {
   id: string;
   sourceKey: string;
   source: SourceDescriptor;
+  request: JobRequest;
+  sourceVersion: string;
+  versionHash: string;
   state: JobState;
   checkpoint: JobState | null;
   error: unknown;
@@ -37,7 +43,9 @@ export interface ListJobsOptions {
 export interface ArtifactRecord { id: string; jobId: string; kind: string; path: string; metadata: unknown; createdAt: string }
 export interface JobEventRecord { from: JobState; to: JobState; createdAt: string }
 export interface ClaimOptions { workerId: string; leaseMs?: number; now?: Date }
+export interface ClaimedJob extends JobRecord { claimToken: string }
 export interface FailureOptions { maxAttempts: number; delayMs: number; now?: Date }
+export interface OwnedArtifactInput { kind: string; path: string; metadata: unknown }
 
 export interface DigestRecord {
   id: string;
@@ -55,6 +63,9 @@ interface JobRow {
   id: string;
   source_key: string;
   source_json: string;
+  request_json: string;
+  source_version: string;
+  version_hash: string;
   state: JobState;
   checkpoint_state: JobState | null;
   error_json: string | null;
@@ -64,6 +75,8 @@ interface JobRow {
   failed_at: string | null;
   expires_at: string | null;
   publishing_verified: number;
+  worker_token: string | null;
+  lease_until: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -73,6 +86,9 @@ function toJob(row: JobRow): JobRecord {
     id: row.id,
     sourceKey: row.source_key,
     source: JSON.parse(row.source_json) as SourceDescriptor,
+    request: JSON.parse(row.request_json) as JobRequest,
+    sourceVersion: row.source_version,
+    versionHash: row.version_hash,
     state: row.state,
     checkpoint: row.checkpoint_state,
     error: row.error_json === null ? null : (JSON.parse(row.error_json) as unknown),
@@ -127,6 +143,7 @@ function toPersistedSource(source: SourceDescriptor): SourceDescriptor {
   }
   if (source.publishedAt !== undefined) persisted.publishedAt = source.publishedAt;
   if (source.reason !== undefined) persisted.reason = source.reason;
+  if (source.version !== undefined) persisted.version = source.version;
   return persisted;
 }
 
@@ -152,14 +169,15 @@ export class JobRepository {
     const id = randomUUID();
     const now = new Date().toISOString();
     const source = toPersistedSource(input.source);
+    const request = input.request ?? { summaryInstructions: "Summarize the source", obsidian: { project: "Inbox", tags: [] }, screenshots: { policy: "key", maxCount: 8 } };
     const insert = this.database.transaction(() => {
       this.database
         .prepare(
           `INSERT OR IGNORE INTO jobs
-            (id, source_key, source_json, state, checkpoint_state, created_at, updated_at)
-           VALUES (?, ?, ?, 'queued', 'queued', ?, ?)`,
+            (id, source_key, source_json, request_json, source_version, version_hash, state, checkpoint_state, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'queued', 'queued', ?, ?)`,
         )
-        .run(id, input.sourceKey, JSON.stringify(source), now, now);
+        .run(id, input.sourceKey, JSON.stringify(source), JSON.stringify(request), input.sourceVersion ?? "legacy", input.versionHash ?? input.sourceKey, now, now);
       const job = this.database
         .prepare("SELECT * FROM jobs WHERE source_key = ?")
         .get(input.sourceKey) as JobRow;
@@ -170,6 +188,15 @@ export class JobRepository {
     });
 
     return toJob(insert());
+  }
+
+  createPending(pendingKey: string, request: JobRequest): string {
+    const id = randomUUID(); const now = new Date().toISOString(); this.database.prepare("INSERT OR IGNORE INTO pending_job_requests (id, pending_key, request_json, created_at) VALUES (?, ?, ?, ?)").run(id, pendingKey, JSON.stringify(request), now);
+    return (this.database.prepare("SELECT id FROM pending_job_requests WHERE pending_key = ?").get(pendingKey) as { id: string }).id;
+  }
+
+  finalizePending(pendingId: string, input: CreateJobInput): JobRecord {
+    const run = this.database.transaction(() => { const job = this.create(input); this.database.prepare("DELETE FROM pending_job_requests WHERE id = ?").run(pendingId); return job; }); return run();
   }
 
   get(id: string): JobRecord | undefined {
@@ -199,9 +226,11 @@ export class JobRepository {
     return this.transitionWithError(id, "failed", serializeError(error));
   }
 
-  recordFailure(id: string, error: AppError, options: FailureOptions): JobRecord {
+  recordFailure(id: string, error: AppError, options: FailureOptions, claimToken?: string): JobRecord {
     const run = this.database.transaction(() => {
       const current = this.requireJob(id);
+      if (claimToken) this.assertOwnership(id, claimToken, options.now ?? new Date());
+      else this.assertUnclaimed(current);
       assertTransition(current.state, "failed", current.checkpoint_state ?? undefined);
       const now = options.now ?? new Date(); const failedAt = now.toISOString(); const attempts = current.attempts + 1;
       const nextAttemptAt = error.retryable && attempts < options.maxAttempts ? new Date(now.getTime() + options.delayMs).toISOString() : null;
@@ -214,7 +243,7 @@ export class JobRepository {
     return toJob(run());
   }
 
-  claimNext(options: ClaimOptions = { workerId: "legacy-worker" }): JobRecord | undefined {
+  claimNext(options: ClaimOptions = { workerId: "legacy-worker" }): ClaimedJob | undefined {
     this.database.exec("BEGIN IMMEDIATE");
     try {
       const nowDate = options.now ?? new Date(); const now = nowDate.toISOString(); const leaseUntil = new Date(nowDate.getTime() + (options.leaseMs ?? 60_000)).toISOString();
@@ -236,36 +265,94 @@ export class JobRepository {
         assertTransition(row.state, resumed, row.checkpoint_state ?? undefined);
         this.appendEvent(row.id, row.state, resumed, null, now);
       }
-      this.database.prepare(`UPDATE jobs SET state = ?, checkpoint_state = ?, claimed_at = ?, error_json = NULL, worker_token = ?, lease_until = ?, next_attempt_at = NULL, updated_at = ? WHERE id = ?`)
-        .run(resumed, resumed, now, options.workerId, leaseUntil, now, row.id);
+      const claimToken = randomUUID();
+      this.database.prepare(`UPDATE jobs SET state = ?, checkpoint_state = ?, claimed_at = ?, error_json = NULL, worker_token = ?, worker_id = ?, lease_until = ?, next_attempt_at = NULL, updated_at = ? WHERE id = ?`)
+        .run(resumed, resumed, now, claimToken, options.workerId, leaseUntil, now, row.id);
       const claimed = this.requireJob(row.id);
       this.database.exec("COMMIT");
-      return toJob(claimed);
+      return { ...toJob(claimed), claimToken };
     } catch (error) {
       if (this.database.inTransaction) this.database.exec("ROLLBACK");
       throw error;
     }
   }
 
-  releaseClaim(id: string, workerId: string): void {
-    this.database.prepare("UPDATE jobs SET worker_token = NULL, lease_until = NULL WHERE id = ? AND worker_token = ?").run(id, workerId);
+  releaseClaim(id: string, claimToken: string): void {
+    this.database.prepare("UPDATE jobs SET worker_token = NULL, worker_id = NULL, lease_until = NULL WHERE id = ? AND worker_token = ?").run(id, claimToken);
   }
 
-  renewClaim(id: string, workerId: string, leaseMs: number, now: Date = new Date()): boolean {
+  renewClaim(id: string, claimToken: string, leaseMs: number, now: Date = new Date()): boolean {
     const leaseUntil = new Date(now.getTime() + leaseMs).toISOString();
-    const result = this.database.prepare(`UPDATE jobs SET lease_until = ? WHERE id = ? AND worker_token = ? AND state IN ('acquiring','transcribing','analyzing','summarizing','publishing')`).run(leaseUntil, id, workerId);
+    const result = this.database.prepare(`UPDATE jobs SET lease_until = ? WHERE id = ? AND worker_token = ? AND lease_until > ? AND state IN ('acquiring','transcribing','analyzing','summarizing','publishing')`).run(leaseUntil, id, claimToken, now.toISOString());
     return result.changes === 1;
+  }
+
+  assertOwnership(id: string, claimToken: string, now: Date = new Date()): void {
+    const owned = this.database.prepare("SELECT 1 FROM jobs WHERE id = ? AND worker_token = ? AND lease_until > ?").get(id, claimToken, now.toISOString());
+    if (!owned) throw new AppError({ code: "JOB_LEASE_LOST", retryable: true, publicMessage: "Job ownership was lost" });
+  }
+
+  transitionOwned(id: string, claimToken: string, to: JobState): JobRecord {
+    this.assertOwnership(id, claimToken); return this.transitionWithError(id, to, null, claimToken);
+  }
+
+  cancelOwned(id: string, claimToken: string): JobRecord { this.assertOwnership(id, claimToken); return this.transitionWithError(id, "cancelled", null, claimToken); }
+
+  recordFailureOwned(id: string, claimToken: string, error: AppError, options: FailureOptions): JobRecord {
+    this.assertOwnership(id, claimToken); return this.recordFailure(id, error, options, claimToken);
   }
 
   cancel(id: string): JobRecord { return this.transitionWithError(id, "cancelled", null); }
 
-  markPublishingVerified(id: string): void { this.database.prepare("UPDATE jobs SET publishing_verified = 1, updated_at = ? WHERE id = ?").run(new Date().toISOString(), id); }
+  markPublishingVerified(id: string, claimToken?: string): void {
+    const now = new Date().toISOString(); const result = claimToken
+      ? this.database.prepare("UPDATE jobs SET publishing_verified = 1, updated_at = ? WHERE id = ? AND worker_token = ? AND lease_until > ?").run(now, id, claimToken, now)
+      : this.database.prepare("UPDATE jobs SET publishing_verified = 1, updated_at = ? WHERE id = ? AND worker_token IS NULL").run(now, id);
+    if (result.changes !== 1) throw new AppError({ code: claimToken ? "JOB_LEASE_LOST" : "JOB_OWNERSHIP_REQUIRED", retryable: true, publicMessage: "Job ownership was lost" });
+  }
 
   putArtifact(jobId: string, kind: string, artifactPath: string, metadata: unknown): ArtifactRecord {
+    this.assertUnclaimed(this.requireJob(jobId));
     const existing = this.getArtifact(jobId, kind); if (existing) return existing;
     const id = randomUUID(); const now = new Date().toISOString();
     this.database.prepare("INSERT INTO artifacts (id, job_id, kind, path, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(id, jobId, kind, artifactPath, JSON.stringify(metadata), now);
     return this.getArtifact(jobId, kind)!;
+  }
+
+  putArtifactOwned(jobId: string, claimToken: string, artifact: OwnedArtifactInput): ArtifactRecord {
+    const run = this.database.transaction(() => { this.assertOwnership(jobId, claimToken); return this.upsertArtifact(jobId, artifact); });
+    return run();
+  }
+
+  commitStageOwned(input: { jobId: string; claimToken: string; expectedState: JobState; nextState: JobState; artifacts: readonly OwnedArtifactInput[]; deleteKinds?: readonly string[] }): JobRecord {
+    const run = this.database.transaction(() => {
+      this.assertOwnership(input.jobId, input.claimToken); const current = this.requireJob(input.jobId);
+      if (current.state !== input.expectedState) throw new AppError({ code: "JOB_STATE_CONFLICT", retryable: true, publicMessage: "Job state changed during stage commit" });
+      assertTransition(current.state, input.nextState, current.checkpoint_state ?? undefined);
+      for (const kind of input.deleteKinds ?? []) this.database.prepare("DELETE FROM artifacts WHERE job_id = ? AND kind = ?").run(input.jobId, kind);
+      for (const artifact of input.artifacts) this.upsertArtifact(input.jobId, artifact);
+      const now = new Date().toISOString();
+      const changed = this.database.prepare("UPDATE jobs SET state = ?, checkpoint_state = ?, error_json = NULL, updated_at = ? WHERE id = ? AND worker_token = ? AND lease_until > ? AND state = ?")
+        .run(input.nextState, input.nextState, now, input.jobId, input.claimToken, now, input.expectedState);
+      if (changed.changes !== 1) throw new AppError({ code: "JOB_LEASE_LOST", retryable: true, publicMessage: "Job ownership was lost" });
+      this.appendEvent(input.jobId, input.expectedState, input.nextState, null, now); return toJob(this.requireJob(input.jobId));
+    });
+    return run();
+  }
+
+  commitArtifactsOwned(jobId: string, claimToken: string, artifacts: readonly OwnedArtifactInput[], deleteKinds: readonly string[] = []): void {
+    const run = this.database.transaction(() => { this.assertOwnership(jobId, claimToken); for (const kind of deleteKinds) this.database.prepare("DELETE FROM artifacts WHERE job_id = ? AND kind = ?").run(jobId, kind); for (const artifact of artifacts) this.upsertArtifact(jobId, artifact); }); run();
+  }
+
+  rewindOwned(jobId: string, claimToken: string, to: JobState, removeKinds: readonly string[]): JobRecord {
+    const run = this.database.transaction(() => {
+      this.assertOwnership(jobId, claimToken); const current = this.requireJob(jobId); const now = new Date().toISOString();
+      for (const kind of removeKinds) this.database.prepare("UPDATE artifacts SET kind = 'stale_' || kind || '_' || substr(id, 1, 8) WHERE job_id = ? AND kind = ?").run(jobId, kind);
+      const changed = this.database.prepare("UPDATE jobs SET state = ?, checkpoint_state = ?, publishing_verified = 0, updated_at = ? WHERE id = ? AND worker_token = ? AND lease_until > ?")
+        .run(to, to, now, jobId, claimToken, now);
+      if (changed.changes !== 1) throw new AppError({ code: "JOB_LEASE_LOST", retryable: true, publicMessage: "Job ownership was lost" });
+      this.appendEvent(jobId, current.state, to, JSON.stringify({ code: "CHECKPOINT_INVALID" }), now); return toJob(this.requireJob(jobId));
+    }); return run();
   }
 
   getArtifact(jobId: string, kind: string): ArtifactRecord | undefined {
@@ -309,9 +396,11 @@ export class JobRepository {
     );
   }
 
-  private transitionWithError(id: string, to: JobState, errorJson: string | null): JobRecord {
+  private transitionWithError(id: string, to: JobState, errorJson: string | null, claimToken?: string): JobRecord {
     const run = this.database.transaction(() => {
       const current = this.requireJob(id);
+      if (claimToken) this.assertOwnership(id, claimToken);
+      else this.assertUnclaimed(current);
       assertTransition(current.state, to, current.checkpoint_state ?? undefined);
       const now = new Date().toISOString();
       const checkpoint =
@@ -343,6 +432,18 @@ export class JobRepository {
       });
     }
     return row;
+  }
+
+  private assertUnclaimed(job: JobRow): void {
+    if (job.worker_token) throw new AppError({ code: "JOB_OWNERSHIP_REQUIRED", retryable: true, publicMessage: "Active job mutation requires its current ownership lease" });
+  }
+
+  private upsertArtifact(jobId: string, artifact: OwnedArtifactInput): ArtifactRecord {
+    const existing = this.getArtifact(jobId, artifact.kind); const id = existing?.id ?? randomUUID(); const now = new Date().toISOString();
+    this.database.prepare(`INSERT INTO artifacts (id, job_id, kind, path, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(job_id, kind) DO UPDATE SET path = excluded.path, metadata_json = excluded.metadata_json, created_at = excluded.created_at`)
+      .run(id, jobId, artifact.kind, artifact.path, JSON.stringify(artifact.metadata), now);
+    return this.getArtifact(jobId, artifact.kind)!;
   }
 
   private appendEvent(

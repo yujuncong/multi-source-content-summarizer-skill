@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 
-import type { JobState, SourceConnector, SourceDescriptor, SourceKind } from "../domain/contracts.js";
+import type { JobRequest, JobState, SourceConnector, SourceDescriptor, SourceKind } from "../domain/contracts.js";
 import { AppError } from "../domain/errors.js";
 import type { JobRecord, JobRepository } from "./repository.js";
 
@@ -8,9 +9,10 @@ const descriptorSchema = z.object({
   kind: z.enum(["baidu", "bilibili", "x", "web"]), contentId: z.string().min(1).max(4_096), title: z.string().min(1).max(16_384),
   author: z.string().max(4_096).optional(), canonicalUrl: z.string().url().max(8_192).optional(), publishedAt: z.string().max(128).optional(),
   canProcess: z.boolean(), reason: z.string().max(8_192).optional(), media: z.enum(["video", "audio", "text", "mixed"]),
+  version: z.object({ hash: z.string().max(512).optional(), etag: z.string().max(512).optional(), modifiedAt: z.string().max(128).optional(), sizeBytes: z.number().int().nonnegative().optional(), id: z.string().max(512).optional() }).strict().optional(),
 }).strict();
 
-export interface PublicJob { id: string; state: JobState; checkpoint: JobState | null; attempts: number; nextAttemptAt: string | null; createdAt: string; updatedAt: string; source: SourceDescriptor; error: { code: string; retryable: boolean; message: string } | null }
+export interface PublicJob { id: string; state: JobState; checkpoint: JobState | null; attempts: number; nextAttemptAt: string | null; createdAt: string; updatedAt: string; source: SourceDescriptor; request: JobRequest; versionHash: string; error: { code: string; retryable: boolean; message: string } | null }
 export interface CleanupService { cleanup(jobId: string, signal: AbortSignal): Promise<{ deferredUntil: string | null }> }
 export interface DigestService {
   preview(date: string, signal: AbortSignal): Promise<{ digestId: string; date: string; itemCount: number }>;
@@ -22,6 +24,8 @@ function safeUrl(value: string | undefined): string | undefined {
   if (!value) return undefined; const url = new URL(value); url.username = ""; url.password = ""; url.search = ""; url.hash = ""; return url.toString();
 }
 function safeSource(source: SourceDescriptor): SourceDescriptor { const canonicalUrl = safeUrl(source.canonicalUrl); return { ...source, ...(canonicalUrl ? { canonicalUrl } : { canonicalUrl: undefined }) }; }
+function stable(value: unknown): string { if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`; if (value && typeof value === "object") return `{${Object.entries(value as Record<string, unknown>).filter(([, item]) => item !== undefined).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => `${JSON.stringify(key)}:${stable(item)}`).join(",")}}`; return JSON.stringify(value); }
+function digest(value: unknown): string { return createHash("sha256").update(stable(value)).digest("hex"); }
 
 export class JobService {
   constructor(private readonly options: JobServiceOptions) {}
@@ -34,10 +38,13 @@ export class JobService {
     return safeSource(parsed.data);
   }
 
-  async create(kind: SourceKind, source: string, signal: AbortSignal): Promise<PublicJob> {
+  async create(kind: SourceKind, source: string, request: JobRequest, signal: AbortSignal): Promise<PublicJob> {
+    const pendingKey = digest({ kind, sourceLocator: digest(source), request }); const pendingId = this.options.repository.createPending(pendingKey, request);
     const descriptor = await this.inspect(kind, source, signal);
     if (!descriptor.canProcess) throw new AppError({ code: "SOURCE_CANNOT_PROCESS", retryable: false, publicMessage: descriptor.reason ?? "Source cannot be processed" });
-    return this.publicJob(this.options.repository.create({ sourceKey: `${kind}:${descriptor.contentId}`, source: descriptor }));
+    const sourceVersion = digest({ kind, contentId: descriptor.contentId, canonicalUrl: descriptor.canonicalUrl, publishedAt: descriptor.publishedAt, version: descriptor.version, sourceVersionHint: request.sourceVersionHint });
+    const versionHash = `sha256:${digest({ sourceVersion, request })}`; const sourceKey = `${kind}:${descriptor.contentId}:${versionHash}`;
+    return this.publicJob(this.options.repository.finalizePending(pendingId, { sourceKey, source: descriptor, request, sourceVersion, versionHash }));
   }
 
   get(id: string): PublicJob {
@@ -58,6 +65,6 @@ export class JobService {
   private publicJob(job: JobRecord): PublicJob {
     const persisted = job.error as { code?: unknown; retryable?: unknown; publicMessage?: unknown } | null;
     const error = persisted && typeof persisted.code === "string" && typeof persisted.retryable === "boolean" && typeof persisted.publicMessage === "string" ? { code: persisted.code, retryable: persisted.retryable, message: persisted.publicMessage } : null;
-    return { id: job.id, state: job.state, checkpoint: job.checkpoint, attempts: job.attempts, nextAttemptAt: job.nextAttemptAt, createdAt: job.createdAt, updatedAt: job.updatedAt, source: safeSource(job.source), error };
+    return { id: job.id, state: job.state, checkpoint: job.checkpoint, attempts: job.attempts, nextAttemptAt: job.nextAttemptAt, createdAt: job.createdAt, updatedAt: job.updatedAt, source: safeSource(job.source), request: job.request, versionHash: job.versionHash, error };
   }
 }

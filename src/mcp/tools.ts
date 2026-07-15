@@ -13,6 +13,13 @@ const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine((value) => {
   const parsed = new Date(`${value}T00:00:00.000Z`); return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
 }, "Invalid calendar date");
 const inspectSchema = z.object({ kind: sourceKind, source: z.string().min(1).max(8_192) }).strict();
+const jobRequestSchema = z.object({
+  summaryInstructions: z.string().trim().min(1).max(8_192),
+  obsidian: z.object({ project: z.string().trim().min(1).max(256), tags: z.array(z.string().trim().min(1).max(64)).max(64).transform((tags) => [...new Set(tags)].sort()) }).strict(),
+  screenshots: z.object({ policy: z.enum(["none", "key", "dense"]), maxCount: z.number().int().min(0).max(24) }).strict().superRefine((value, context) => { if ((value.policy === "none") !== (value.maxCount === 0)) context.addIssue({ code: "custom", message: "none requires zero screenshots; enabled policies require a positive maximum" }); }),
+  sourceVersionHint: z.string().trim().min(1).max(512).optional(),
+}).strict().transform((request) => ({ ...request, summaryInstructions: request.summaryInstructions.replace(/\r\n/g, "\n"), obsidian: { project: request.obsidian.project, tags: request.obsidian.tags } }));
+const createSchema = inspectSchema.extend({ request: jobRequestSchema }).strict();
 const idSchema = z.object({ jobId: identifier }).strict();
 const listSchema = z.object({ state: jobState.optional(), limit: z.number().int().min(1).max(50).default(20), cursor: z.string().regex(/^\d{1,7}$/).optional() }).strict();
 const digestSchema = z.object({ date }).strict();
@@ -41,8 +48,8 @@ export function createContentToolDefinitions(service: JobService): ContentToolDe
   return [
     { name: "content.inspect_source", description: "Inspect a supported source without enqueueing it.", schema: inspectSchema, annotations: externalRead,
       handler: (input, signal) => safely(async () => { const value = inspectSchema.parse(input); return { source: await service.inspect(value.kind as SourceKind, value.source, signal) }; }) },
-    { name: "create_job", description: "Durably enqueue a source summarization job and return immediately.", schema: inspectSchema, annotations: { ...mutation, openWorldHint: true },
-      handler: (input, signal) => safely(async () => { const value = inspectSchema.parse(input); return { job: await service.create(value.kind as SourceKind, value.source, signal) }; }) },
+    { name: "create_job", description: "Durably enqueue a source summarization job and return immediately.", schema: createSchema, annotations: { ...mutation, openWorldHint: true },
+      handler: (input, signal) => safely(async () => { const value = createSchema.parse(input); return { job: await service.create(value.kind as SourceKind, value.source, value.request, signal) }; }) },
     { name: "get_job", description: "Get public status for one durable job.", schema: idSchema, annotations: readOnly,
       handler: (input) => safely(async () => { const value = idSchema.parse(input); return { job: service.get(value.jobId) }; }) },
     { name: "list_jobs", description: "List public job status with bounded cursor pagination.", schema: listSchema, annotations: readOnly,
