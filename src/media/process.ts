@@ -5,10 +5,10 @@ import path from "node:path";
 import { AppError } from "../domain/errors.js";
 import { runProcess, type SpawnProcess } from "./ffmpeg.js";
 import { analyzeFrame, type FrameCandidate } from "./frames.js";
-import { createOcrAnnotator, createTesseractCliOcrEngine } from "./ocr.js";
+import { createOcrAnnotator, createTesseractCliOcrEngine, type OcrEngine } from "./ocr.js";
 
 export interface PreparedMedia { audioPath: string; durationMs: number; candidates: FrameCandidate[]; warnings: string[] }
-export type MediaRacePhase = "afterInputValidation" | "beforePublish";
+export type MediaRacePhase = "afterStagingCreated" | "afterInputValidation" | "beforePublish";
 export interface MediaProcessorOptions {
   ffmpegBinary?: string;
   ffprobeBinary?: string;
@@ -18,6 +18,7 @@ export interface MediaProcessorOptions {
   signal?: AbortSignal;
   analyzeFrame?: (imagePath: string, timestampMs: number, sceneScore: number) => Promise<FrameCandidate>;
   annotateCandidate?: ((candidate: FrameCandidate, signal?: AbortSignal) => Promise<FrameCandidate>) | false;
+  ocrEngine?: OcrEngine;
   raceHook?: (phase: MediaRacePhase, path: string) => void | Promise<void>;
 }
 interface Identity { dev: number; ino: number }
@@ -48,12 +49,13 @@ export class MediaProcessor {
     const lexicalInput = path.resolve(inputPath); const inputReal = await realpath(lexicalInput); const inputStats = await lstat(lexicalInput);
     if (!isNested(inputReal, jobReal) || inputStats.isSymbolicLink() || !inputStats.isFile()) throw new AppError({ code: "MEDIA_PATH_ESCAPE", retryable: false, publicMessage: "Media input is outside the private job directory" });
     const inputIdentity = identity(inputStats);
-    const staging = await mkdtemp(path.join(jobReal, ".media-staging-"));
-    const stagingIdentity = identity(await lstat(staging));
-    const frames = path.join(staging, "frames"); await mkdir(frames, { mode: 0o700 });
-    const audioPath = path.join(staging, "audio.wav");
-    let ownedRoot = staging;
+    let staging: string | undefined; let stagingIdentity: Identity | undefined; let ownedRoot: string | undefined;
     try {
+      staging = await mkdtemp(path.join(jobReal, ".media-staging-")); ownedRoot = staging;
+      stagingIdentity = identity(await lstat(staging));
+      await this.options.raceHook?.("afterStagingCreated", staging);
+      const frames = path.join(staging, "frames"); await mkdir(frames, { mode: 0o700 });
+      const audioPath = path.join(staging, "audio.wav");
       await this.options.raceHook?.("afterInputValidation", inputReal);
       await this.assertIdentity(lexicalJob, jobReal, jobIdentity); await this.assertIdentity(lexicalInput, inputReal, inputIdentity); await this.assertIdentity(staging, staging, stagingIdentity);
       const common = { spawn: this.options.spawn, stderrLimitBytes: this.options.stderrLimitBytes, sensitivePaths: [lexicalInput, inputReal, jobReal, staging], timeoutMs: this.options.timeoutMs, signal: this.options.signal };
@@ -96,7 +98,7 @@ export class MediaProcessor {
       for (const [name, outputIdentity] of frameIdentities) await this.assertRegular(path.join(ready, "frames", name), ready, outputIdentity);
       const frameAnalyzer = this.options.analyzeFrame ?? analyzeFrame;
       const explicitAnnotator = typeof this.options.annotateCandidate === "function" ? this.options.annotateCandidate : undefined;
-      const defaultAnnotator = this.options.annotateCandidate === undefined ? createOcrAnnotator(createTesseractCliOcrEngine({ spawn: this.options.spawn, timeoutMs: Math.min(this.options.timeoutMs, 30_000) })) : undefined;
+      const defaultAnnotator = this.options.annotateCandidate === undefined ? createOcrAnnotator(this.options.ocrEngine ?? createTesseractCliOcrEngine({ spawn: this.options.spawn, timeoutMs: Math.min(this.options.timeoutMs, 30_000) })) : undefined;
       const candidates: FrameCandidate[] = []; const warnings: string[] = [];
       for (const description of descriptions) {
         const framePath = path.join(ready, "frames", description.name);
@@ -104,12 +106,16 @@ export class MediaProcessor {
         if (explicitAnnotator) candidates.push(await explicitAnnotator(analyzed, this.options.signal));
         else if (defaultAnnotator) {
           try { candidates.push(await defaultAnnotator(analyzed, this.options.signal)); }
-          catch { candidates.push(analyzed); if (!warnings.length) warnings.push("OCR unavailable; evidence frames were kept without OCR text"); }
+          catch (error) {
+            const missingLanguage = error instanceof AppError && error.code === "MEDIA_PROCESS_FAILED" && /error opening data file|failed loading language|couldn'?t load any languages|traineddata/i.test(error.publicMessage);
+            if (!(error instanceof AppError) || (error.code !== "MEDIA_TOOL_UNAVAILABLE" && !missingLanguage)) throw error;
+            candidates.push(analyzed); if (!warnings.length) warnings.push("OCR unavailable; evidence frames were kept without OCR text");
+          }
         } else candidates.push(analyzed);
       }
       return { audioPath: path.join(ready, "audio.wav"), durationMs: Math.round(durationSeconds * 1000), candidates, warnings };
     } catch (error) {
-      await this.cleanupOwned(ownedRoot, stagingIdentity);
+      if (ownedRoot && stagingIdentity) await this.cleanupOwned(ownedRoot, stagingIdentity);
       throw error;
     }
   }
@@ -133,15 +139,20 @@ export class MediaProcessor {
     try {
       await this.assertIdentity(root, root, expected);
       const frames = path.join(root, "frames");
-      const frameStats = await lstat(frames); if (!frameStats.isDirectory() || frameStats.isSymbolicLink()) return;
-      const names = await readdir(frames);
-      for (const name of names) {
-        if (!/^(?:scene|interval)-\d+\.jpg$/i.test(name)) return;
-        await this.assertRegular(path.join(frames, name), root);
+      let hasFrames = true; let names: string[] = [];
+      try {
+        const frameStats = await lstat(frames); if (!frameStats.isDirectory() || frameStats.isSymbolicLink()) return;
+        names = await readdir(frames);
+        for (const name of names) {
+          if (!/^(?:scene|interval)-\d+\.jpg$/i.test(name)) return;
+          await this.assertRegular(path.join(frames, name), root);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") hasFrames = false; else return;
       }
       let hasAudio = true; try { await this.assertRegular(path.join(root, "audio.wav"), root); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") hasAudio = false; else return; }
       for (const name of names) await unlink(path.join(frames, name));
-      await rmdir(frames); if (hasAudio) await unlink(path.join(root, "audio.wav")); await rmdir(root);
+      if (hasFrames) await rmdir(frames); if (hasAudio) await unlink(path.join(root, "audio.wav")); await rmdir(root);
     } catch { /* retain anything whose ownership cannot be proven */ }
   }
 }

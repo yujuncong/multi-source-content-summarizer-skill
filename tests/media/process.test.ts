@@ -106,6 +106,23 @@ describe("MediaProcessor", () => {
     expect(Buffer.byteLength(error.publicMessage)).toBeLessThan(400);
   });
 
+  it("consumes a cross-chunk Authorization Bearer credential without retaining unbounded active data", async () => {
+    const credential = "S".repeat(200_000) + "密钥";
+    const spawn = () => {
+      const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill(): boolean };
+      child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => true;
+      queueMicrotask(() => {
+        for (const chunk of ["Author", "ization: Bearer ", credential.slice(0, 100_000), credential.slice(100_000), "\nnext=安全"]) child.stderr.emit("data", chunk);
+        child.emit("close", 1, null);
+      });
+      return child;
+    };
+    const error = await runProcess("ffmpeg", [], { spawn, stderrLimitBytes: 64, timeoutMs: 1_000 }).catch((value: unknown) => value);
+    expect(error.publicMessage).toContain("Authorization=[redacted]");
+    expect(error.publicMessage).not.toMatch(/Bearer|SSSS|密钥/);
+    expect(Buffer.byteLength(error.publicMessage)).toBeLessThan(256);
+  });
+
   it("normalizes a synchronous spawn failure without exposing its cause", async () => {
     const spawn = () => { throw new Error("could not open C:\\private\\token=SUPERSECRET"); };
     const error = await runProcess("ffmpeg", [], { spawn, timeoutMs: 1_000 }).catch((value: unknown) => value);
@@ -267,6 +284,48 @@ describe("MediaProcessor", () => {
     const result = await new MediaProcessor({ spawn, analyzeFrame: async (framePath, timestampMs, sceneScore) => candidate(timestampMs, { path: framePath, sceneScore }) }).prepare(input, job);
     expect(result.candidates).toHaveLength(1);
     expect(result.warnings).toContain("OCR unavailable; evidence frames were kept without OCR text");
+  });
+
+  it("does not downgrade default OCR cancellation, timeout, or unknown defects", async () => {
+    for (const mode of ["abort", "timeout", "unknown"] as const) {
+      const { job } = tempJob(); const input = path.join(job, "input.mp4"); writeFileSync(input, "media"); const controller = new AbortController(); const base = fakeSpawn([]);
+      const spawn = (command: string, args: readonly string[], options: Record<string, unknown>) => {
+        if (command !== "tesseract") return base(command, args, options);
+        const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill(signal?: string): boolean };
+        child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = (signal = "SIGKILL") => { queueMicrotask(() => child.emit("close", null, signal)); return true; };
+        if (mode === "abort") queueMicrotask(() => controller.abort());
+        return child;
+      };
+      const defect = new Error("ocr implementation defect");
+      const processor = new MediaProcessor({ spawn, timeoutMs: 15, signal: controller.signal, analyzeFrame: async (framePath, timestampMs, sceneScore) => candidate(timestampMs, { path: framePath, sceneScore }), ...(mode === "unknown" ? { ocrEngine: { recognize: async () => { throw defect; } } } : {}) });
+      const error = await processor.prepare(input, job).catch((value: unknown) => value);
+      if (mode === "abort") expect(error).toMatchObject({ code: "MEDIA_PROCESS_ABORTED" });
+      else if (mode === "timeout") expect(error).toMatchObject({ code: "MEDIA_PROCESS_TIMEOUT" });
+      else expect(error).toBe(defect);
+    }
+  });
+
+  it("downgrades missing OCR language data but propagates an unrelated Tesseract crash", async () => {
+    for (const mode of ["language", "crash"] as const) {
+      const { job } = tempJob(); const input = path.join(job, "input.mp4"); writeFileSync(input, "media"); const base = fakeSpawn([]);
+      const spawn = (command: string, args: readonly string[], options: Record<string, unknown>) => {
+        if (command !== "tesseract") return base(command, args, options);
+        const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill(): boolean };
+        child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => true;
+        queueMicrotask(() => { child.stderr.emit("data", mode === "language" ? "Error opening data file eng.traineddata; Failed loading language 'eng'" : "segmentation fault in OCR engine"); child.emit("close", 1, null); });
+        return child;
+      };
+      const result = await new MediaProcessor({ spawn, analyzeFrame: async (framePath, timestampMs, sceneScore) => candidate(timestampMs, { path: framePath, sceneScore }) }).prepare(input, job).catch((value: unknown) => value);
+      if (mode === "language") expect(result.warnings).toContain("OCR unavailable; evidence frames were kept without OCR text");
+      else expect(result).toMatchObject({ code: "MEDIA_PROCESS_FAILED" });
+    }
+  });
+
+  it("cleans a newly created staging directory when initialization is interrupted", async () => {
+    const { job } = tempJob(); const input = path.join(job, "input.mp4"); writeFileSync(input, "media");
+    const processor = new MediaProcessor({ spawn: fakeSpawn([]), raceHook: async (phase) => { if ((phase as string) === "afterStagingCreated") throw new Error("initialization interrupted"); } });
+    await expect(processor.prepare(input, job)).rejects.toThrow("initialization interrupted");
+    expect(readdirSync(job).filter((name) => name.startsWith(".media-staging-"))).toEqual([]);
   });
 
   it("bounds and sanitizes FFmpeg stderr in public failures", async () => {

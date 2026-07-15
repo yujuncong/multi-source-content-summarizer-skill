@@ -45,7 +45,7 @@ export function sanitizeProcessError(value: string, sensitivePaths: readonly str
 }
 
 class StreamingErrorSanitizer {
-  private secretActive = false;
+  private secretTerminator: RegExp | undefined;
   private urlActive = false;
   private pending = "";
   private output = "";
@@ -57,10 +57,10 @@ class StreamingErrorSanitizer {
   private append(value: string): void { this.output = boundedAppend(this.output, value.replace(/[\r\n\t]+/g, " "), this.limit); }
   private drain(final: boolean): void {
     while (this.pending) {
-      if (this.secretActive) {
-        const end = this.pending.search(/[\s,;]/);
+      if (this.secretTerminator) {
+        const end = this.pending.search(this.secretTerminator);
         if (end < 0) { if (final) this.pending = ""; return; }
-        this.secretActive = false;
+        this.secretTerminator = undefined;
         this.pending = this.pending.slice(end);
         continue;
       }
@@ -98,7 +98,7 @@ class StreamingErrorSanitizer {
       if (match.kind === "path") { this.append("[path]"); continue; }
       if (match.kind === "url") { this.append("[url]"); this.urlActive = true; continue; }
       this.append(`${match.label}=[redacted]`);
-      this.secretActive = true;
+      this.secretTerminator = match.label?.toLowerCase() === "authorization" ? /[\r\n,;]/ : /[\s,;]/;
     }
   }
   value(): string { this.drain(true); return this.output.trim(); }
@@ -162,6 +162,7 @@ export async function runProcess(binary: string, args: readonly string[], option
     const abort = () => fail(new AppError({ code: "MEDIA_PROCESS_ABORTED", retryable: false, publicMessage: "Media processing was cancelled" }));
     const timer = setTimeout(() => fail(new AppError({ code: "MEDIA_PROCESS_TIMEOUT", retryable: true, publicMessage: "Media processing timed out" })), timeoutMs);
     options.signal?.addEventListener("abort", abort, { once: true });
+    if (options.signal?.aborted) { abort(); return; }
     child.stdout.on("data", (chunk) => { stdout = boundedAppend(stdout, String(chunk), stdoutLimit); });
     child.stderr.on("data", (chunk) => { sanitizer.push(chunk); sceneCollector.push(chunk); });
     child.once("error", (cause) => fail(new AppError({ code: "MEDIA_TOOL_UNAVAILABLE", retryable: false, publicMessage: "Media processing tool could not be started", cause })));
