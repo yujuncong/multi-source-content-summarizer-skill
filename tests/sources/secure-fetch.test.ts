@@ -22,7 +22,7 @@ describe("pinned public transport", () => {
   });
 
   it("keeps one absolute deadline through a trickling response body", async () => {
-    const dial = async () => new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode("a")); setTimeout(() => { controller.enqueue(new TextEncoder().encode("b")); controller.close(); }, 180); } }));
+    let trickleTimer: NodeJS.Timeout; const dial = async () => new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode("a")); trickleTimer = setTimeout(() => { controller.enqueue(new TextEncoder().encode("b")); controller.close(); }, 180); }, cancel() { clearTimeout(trickleTimer); } }));
     const transport = new PinnedHttpTransport({ resolve: async () => [{ address: "93.184.216.34", family: 4 }], dial });
     const response = await transport.request(new URL("https://example.com/slow"), { method: "GET", headers: {}, signal: new AbortController().signal, timeoutMs: 100 });
     await expect(response.text()).rejects.toMatchObject({ code: "SECURE_TRANSPORT_TIMEOUT" });
@@ -35,4 +35,5 @@ describe("pinned public transport", () => {
     const excessive = new PinnedHttpTransport({ resolve: async () => Array.from({ length: 17 }, () => ({ address: "1.1.1.1", family: 4 })), dial: vi.fn() });
     await expect(excessive.request(new URL("https://example.com/a"), { method: "GET", headers: {}, signal: new AbortController().signal, timeoutMs: 1000 })).rejects.toMatchObject({ code: "SECURE_TRANSPORT_BLOCKED" });
   });
+  it("enforces the deadline even when a custom dialer ignores AbortSignal", async () => { const transport = new PinnedHttpTransport({ resolve: async () => [{ address: "1.1.1.1", family: 4 }], dial: async () => await new Promise(() => undefined) }); await expect(transport.request(new URL("https://example.com/a"), { method: "GET", headers: {}, signal: new AbortController().signal, timeoutMs: 100 })).rejects.toMatchObject({ code: "SECURE_TRANSPORT_TIMEOUT" }); });
 });

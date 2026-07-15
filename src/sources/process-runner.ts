@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
+import path from "node:path";
 import type { Readable } from "node:stream";
 import { AppError } from "../domain/errors.js";
 
@@ -7,8 +8,9 @@ export interface ProcessRunOptions { cwd?: string; signal: AbortSignal; timeoutM
 export interface ProcessRunner { run(command: string, args: readonly string[], options: ProcessRunOptions): Promise<ProcessResult>; }
 function processError(code: string, message: string, retryable = false): AppError { return new AppError({ code, retryable, publicMessage: message }); }
 export function windowsTreeKillArgs(pid: number): readonly string[] { return ["/PID", String(pid), "/T", "/F"]; }
+export function windowsTreeKillPath(environment: NodeJS.ProcessEnv = process.env): string | undefined { const root = environment.SystemRoot ?? environment.SYSTEMROOT; if (!root || root.includes("\0") || !path.win32.isAbsolute(root)) return undefined; const resolved = path.win32.resolve(root); if (!/^[A-Za-z]:\\[^\r\n]+$/.test(resolved)) return undefined; const candidate = path.win32.join(resolved, "System32", "taskkill.exe"); return path.win32.relative(resolved, candidate).startsWith("..") ? undefined : candidate; }
 type WindowsTreeKiller = (pid: number) => Promise<boolean>;
-const defaultWindowsTreeKiller: WindowsTreeKiller = async (pid) => await new Promise((resolve) => { try { const killer = spawn("taskkill", [...windowsTreeKillArgs(pid)], { shell: false, windowsHide: true, stdio: "ignore" }); killer.once("error", () => resolve(false)); killer.once("close", (code) => resolve(code === 0)); } catch { resolve(false); } });
+const defaultWindowsTreeKiller: WindowsTreeKiller = async (pid) => await new Promise((resolve) => { const executable = windowsTreeKillPath(); if (!executable) { resolve(false); return; } try { const killer = spawn(executable, [...windowsTreeKillArgs(pid)], { shell: false, windowsHide: true, stdio: "ignore" }); killer.once("error", () => resolve(false)); killer.once("close", (code) => resolve(code === 0)); } catch { resolve(false); } });
 
 export class SafeProcessRunner implements ProcessRunner {
   constructor(private readonly windowsTreeKiller: WindowsTreeKiller = defaultWindowsTreeKiller) {}
