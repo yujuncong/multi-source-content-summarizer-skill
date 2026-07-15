@@ -9,6 +9,8 @@ function migrateUnsafe(database: Database.Database): void {
       request_json TEXT NOT NULL DEFAULT '{"summaryInstructions":"Summarize the source","obsidian":{"project":"Inbox","tags":[]},"screenshots":{"policy":"key","maxCount":8}}',
       source_version TEXT NOT NULL DEFAULT 'legacy',
       version_hash TEXT NOT NULL DEFAULT 'legacy',
+      cleanup_status TEXT NOT NULL DEFAULT 'none',
+      cleanup_retained_json TEXT NOT NULL DEFAULT '[]',
       state TEXT NOT NULL,
       checkpoint_state TEXT,
       error_json TEXT,
@@ -73,6 +75,8 @@ function migrateUnsafe(database: Database.Database): void {
     request_json: "TEXT NOT NULL DEFAULT '{\"summaryInstructions\":\"Summarize the source\",\"obsidian\":{\"project\":\"Inbox\",\"tags\":[]},\"screenshots\":{\"policy\":\"key\",\"maxCount\":8}}'",
     source_version: "TEXT NOT NULL DEFAULT 'legacy'",
     version_hash: "TEXT NOT NULL DEFAULT 'legacy'",
+    cleanup_status: "TEXT NOT NULL DEFAULT 'none'",
+    cleanup_retained_json: "TEXT NOT NULL DEFAULT '[]'",
   };
   for (const [name, definition] of Object.entries(additions)) {
     if (!columns.has(name)) database.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${definition}`);

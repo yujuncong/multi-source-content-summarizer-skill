@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { lstat, mkdir, open, readFile, realpath, rename } from "node:fs/promises";
 import path from "node:path";
 
@@ -39,13 +40,26 @@ function adapterValue<T>(schema: z.ZodType<T>, value: unknown): T {
   return result.data;
 }
 function cancelled(cause?: unknown): AppError { return new AppError({ code: "JOB_CANCELLED", retryable: false, publicMessage: "Job was cancelled", cause }); }
+function cleanupPending(cause?: unknown): AppError { return new AppError({ code: "CLEANUP_PENDING", retryable: true, publicMessage: "Published output is complete; temporary-file cleanup remains pending", cause }); }
 function appError(error: unknown): AppError {
   if (error instanceof AppError) return error;
   if (error instanceof DOMException && error.name === "AbortError") return cancelled(error);
   return new AppError({ code: "JOB_STAGE_FAILED", retryable: false, publicMessage: "A job stage failed", cause: error });
 }
-interface Integrity { sha256: string; size: number; dev: number; ino: number }
+export interface Integrity { sha256: string; size: number; dev: number; ino: number }
 interface CheckpointMetadata<T> { payload: T; integrity: Integrity; fileKinds: string[] }
+
+export async function streamFileIntegrity(file: string, jobDir: string, signal: AbortSignal): Promise<Integrity> {
+  if (signal.aborted) throw cancelled(signal.reason); const lexical = path.resolve(file); const resolved = await realpath(lexical); const before = await lstat(lexical); const relative = path.relative(jobDir, resolved);
+  if (!before.isFile() || before.isSymbolicLink() || relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new AppError({ code: "ADAPTER_OUTPUT_INVALID", retryable: false, publicMessage: "Stage file is outside the private job directory" });
+  const hash = createHash("sha256"); const stream = createReadStream(lexical, { highWaterMark: 1024 * 1024 }); const abort = () => stream.destroy(cancelled(signal.reason)); signal.addEventListener("abort", abort, { once: true });
+  try { for await (const chunk of stream) { if (signal.aborted) throw cancelled(signal.reason); hash.update(chunk as Buffer); } }
+  catch (cause) { if (cause instanceof AppError) throw cause; if (signal.aborted) throw cancelled(signal.reason ?? cause); throw cause; }
+  finally { signal.removeEventListener("abort", abort); stream.destroy(); }
+  const afterResolved = await realpath(lexical); const after = await lstat(lexical);
+  if (!after.isFile() || after.isSymbolicLink() || afterResolved !== resolved || after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size) throw new AppError({ code: "ARTIFACT_IDENTITY_CHANGED", retryable: true, publicMessage: "Stage file changed during integrity verification" });
+  return { sha256: hash.digest("hex"), size: after.size, dev: after.dev, ino: after.ino };
+}
 
 export class JobWorker {
   private readonly leaseMs: number; private readonly maxAttempts: number; private readonly baseDelayMs: number;
@@ -66,6 +80,7 @@ export class JobWorker {
     try { return await this.execute(job, job.claimToken, executionSignal); }
     catch (error) {
       if (leaseLost) throw new AppError({ code: "JOB_LEASE_LOST", retryable: true, publicMessage: "Job ownership was lost", cause: error });
+      const after = this.options.repository.get(job.id); if (after?.state === "completed" && after.cleanupStatus === "pending") throw cleanupPending(error);
       const safe = signal.aborted ? cancelled(signal.reason ?? error) : appError(error);
       const current = this.options.repository.get(job.id);
       if (current && current.state !== "completed" && current.state !== "failed" && current.state !== "cancelled") {
@@ -77,89 +92,95 @@ export class JobWorker {
   }
 
   private async execute(claimed: JobRecord, claimToken: string, signal: AbortSignal): Promise<JobRecord> {
-    const repository = this.options.repository; const id = claimed.id; repository.assertOwnership(id, claimToken); const jobDir = await this.ensureJobDirectory(id); repository.assertOwnership(id, claimToken);
+    const repository = this.options.repository; const id = claimed.id;
+    if (claimed.state === "completed" && claimed.cleanupStatus === "pending") return this.executeCleanup(claimed, claimToken, signal);
+    repository.assertOwnership(id, claimToken); const jobDir = await this.ensureJobDirectory(id); repository.assertOwnership(id, claimToken);
     if (!repository.getArtifact(id, "cache_dir")) repository.putArtifactOwned(id, claimToken, { kind: "cache_dir", path: jobDir, metadata: { retained: true } });
     let state = repository.get(id)!.state;
     const ranks: Record<JobState, number> = { queued: 0, acquiring: 1, transcribing: 2, analyzing: 3, summarizing: 4, publishing: 5, completed: 6, failed: 7, cancelled: 7 };
-    let acquired = await this.loadCheckpoint(id, jobDir, "acquired", acquiredSchema);
-    if (ranks[state] >= 2 && !acquired) { state = repository.rewindOwned(id, claimToken, "acquiring", ["acquired", "transcript", "frames", "summary", "publish_receipt"]).state; }
+    let acquired = await this.loadCheckpoint(id, jobDir, "acquired", acquiredSchema, signal);
+    if (ranks[state] >= 2 && !acquired) { state = repository.rewindOwned(id, claimToken, "acquiring").state; }
     if (state === "acquiring") {
       if (!acquired) { repository.assertOwnership(id, claimToken); acquired = adapterValue(acquiredSchema, await this.options.pipeline.acquire({ source: adapterValue(sourceSchema, claimed.source), targetDir: jobDir, signal })); repository.assertOwnership(id, claimToken); if (acquired.descriptor.kind !== claimed.source.kind || acquired.descriptor.contentId !== claimed.source.contentId || JSON.stringify(acquired.descriptor.version) !== JSON.stringify(claimed.source.version)) throw new AppError({ code: "SOURCE_VERSION_CHANGED", retryable: false, publicMessage: "Source content changed after inspection; create a new job for the new version" }); }
-      this.abort(signal); state = (await this.commitCheckpoint(id, claimToken, jobDir, "acquired", "acquiring", "transcribing", acquired, acquired.files)).state;
+      this.abort(signal); state = (await this.commitCheckpoint(id, claimToken, jobDir, "acquired", "acquiring", "transcribing", acquired, acquired.files, signal)).state;
     }
     if (!acquired) throw new AppError({ code: "CHECKPOINT_MISSING", retryable: false, publicMessage: "Acquisition checkpoint is missing" });
-    let transcriptPayload = await this.loadCheckpoint(id, jobDir, "transcript", z.object({ transcript: transcriptSchema }).strict());
-    if (ranks[state] >= 3 && !transcriptPayload) { state = repository.rewindOwned(id, claimToken, "transcribing", ["transcript", "frames", "summary", "publish_receipt"]).state; }
+    let transcriptPayload = await this.loadCheckpoint(id, jobDir, "transcript", z.object({ transcript: transcriptSchema }).strict(), signal);
+    if (ranks[state] >= 3 && !transcriptPayload) { state = repository.rewindOwned(id, claimToken, "transcribing").state; }
     let transcript = transcriptPayload?.transcript;
     if (state === "transcribing") {
       let files: string[] = [];
       if (!transcript) { repository.assertOwnership(id, claimToken); const output = await this.options.pipeline.transcribe({ acquired, targetDir: jobDir, signal }); repository.assertOwnership(id, claimToken); if (Array.isArray(output)) transcript = adapterValue(transcriptSchema, output); else { transcript = adapterValue(transcriptSchema, output.transcript); files = output.files; } }
-      this.abort(signal); state = (await this.commitCheckpoint(id, claimToken, jobDir, "transcript", "transcribing", "analyzing", { transcript }, files)).state;
+      this.abort(signal); state = (await this.commitCheckpoint(id, claimToken, jobDir, "transcript", "transcribing", "analyzing", { transcript }, files, signal)).state;
     }
     if (!transcript) throw new AppError({ code: "CHECKPOINT_MISSING", retryable: false, publicMessage: "Transcript checkpoint is missing" });
-    let framePayload = await this.loadCheckpoint(id, jobDir, "frames", z.object({ frames: frameSchema }).strict());
-    if (ranks[state] >= 4 && !framePayload) { state = repository.rewindOwned(id, claimToken, "analyzing", ["frames", "summary", "publish_receipt"]).state; }
+    let framePayload = await this.loadCheckpoint(id, jobDir, "frames", z.object({ frames: frameSchema }).strict(), signal);
+    if (ranks[state] >= 4 && !framePayload) { state = repository.rewindOwned(id, claimToken, "analyzing").state; }
     let frames = framePayload?.frames;
     if (state === "analyzing") {
       let files: string[] = [];
       if (!frames) { repository.assertOwnership(id, claimToken); const output = await this.options.pipeline.analyze({ acquired, targetDir: jobDir, signal }); repository.assertOwnership(id, claimToken); if (Array.isArray(output)) frames = adapterValue(frameSchema, output); else { frames = adapterValue(frameSchema, output.frames); files = output.files; } }
       files = [...new Set([...files, ...frames.map((frame) => frame.path)])];
-      this.abort(signal); state = (await this.commitCheckpoint(id, claimToken, jobDir, "frames", "analyzing", "summarizing", { frames }, files)).state;
+      this.abort(signal); state = (await this.commitCheckpoint(id, claimToken, jobDir, "frames", "analyzing", "summarizing", { frames }, files, signal)).state;
     }
     if (!frames) throw new AppError({ code: "CHECKPOINT_MISSING", retryable: false, publicMessage: "Analysis checkpoint is missing" });
-    let summaryPayload = await this.loadCheckpoint(id, jobDir, "summary", z.object({ summary: summarySchema }).strict());
-    if (ranks[state] >= 5 && !summaryPayload) { state = repository.rewindOwned(id, claimToken, "summarizing", ["summary", "publish_receipt"]).state; }
+    let summaryPayload = await this.loadCheckpoint(id, jobDir, "summary", z.object({ summary: summarySchema }).strict(), signal);
+    if (ranks[state] >= 5 && !summaryPayload) { state = repository.rewindOwned(id, claimToken, "summarizing").state; }
     let summary = summaryPayload?.summary;
     if (state === "summarizing") {
       if (!summary) { repository.assertOwnership(id, claimToken); summary = adapterValue(summarySchema, await this.options.pipeline.summarize({ source: claimed.source, request: claimed.request, acquired, transcript, frames, signal })); repository.assertOwnership(id, claimToken); }
-      this.abort(signal); state = (await this.commitCheckpoint(id, claimToken, jobDir, "summary", "summarizing", "publishing", { summary }, [])).state;
+      this.abort(signal); state = (await this.commitCheckpoint(id, claimToken, jobDir, "summary", "summarizing", "publishing", { summary }, [], signal)).state;
     }
     if (!summary) throw new AppError({ code: "CHECKPOINT_MISSING", retryable: false, publicMessage: "Summary checkpoint is missing" });
-    let receipt = (await this.loadCheckpoint(id, jobDir, "publish_receipt", z.object({ receipt: receiptSchema }).strict()))?.receipt;
+    let receipt = (await this.loadCheckpoint(id, jobDir, "publish_receipt", z.object({ receipt: receiptSchema }).strict(), signal))?.receipt;
     if (state === "publishing") {
       const versionHash = `sha256:${createHash("sha256").update(JSON.stringify({ requestVersion: claimed.versionHash, source: claimed.source, request: claimed.request, transcript, frames, summary })).digest("hex")}`;
       if (!receipt) { repository.assertOwnership(id, claimToken); receipt = adapterValue(receiptSchema, await this.options.pipeline.publish({ jobId: id, versionHash, source: claimed.source, request: claimed.request, summary, transcript, signal })); repository.assertOwnership(id, claimToken); }
       if (!receipt.verified) throw new AppError({ code: "PUBLISH_UNVERIFIED", retryable: false, publicMessage: "Published output could not be verified" });
-      if (!repository.getArtifact(id, "publish_receipt")) await this.commitCheckpointArtifacts(id, claimToken, jobDir, "publish_receipt", { receipt }, []);
-      repository.markPublishingVerified(id, claimToken); this.abort(signal); repository.assertOwnership(id, claimToken);
-      await this.options.pipeline.cleanup({ jobId: id, retainedPaths: receipt.retainedAttachments, publishingVerified: true, signal });
-      repository.assertOwnership(id, claimToken); this.abort(signal); return repository.transitionOwned(id, claimToken, "completed");
+      if (!repository.getArtifact(id, "publish_receipt")) await this.commitCheckpointArtifacts(id, claimToken, jobDir, "publish_receipt", { receipt }, [], signal);
+      const completed = repository.completePublishingOwned(id, claimToken, receipt.retainedAttachments); return this.executeCleanup(completed, claimToken, signal);
     }
     throw new AppError({ code: "JOB_STATE_INVALID", retryable: false, publicMessage: "Job state cannot be executed" });
   }
 
+  private async executeCleanup(job: JobRecord, claimToken: string, signal: AbortSignal): Promise<JobRecord> {
+    this.options.repository.assertOwnership(job.id, claimToken); this.abort(signal);
+    await this.options.pipeline.cleanup({ jobId: job.id, retainedPaths: job.cleanupRetained, publishingVerified: true, signal });
+    this.options.repository.assertOwnership(job.id, claimToken); this.abort(signal); return this.options.repository.markCleanupDoneOwned(job.id, claimToken);
+  }
+
   private abort(signal: AbortSignal): void { if (signal.aborted) throw cancelled(signal.reason); }
-  private async commitCheckpoint(jobId: string, claimToken: string, jobDir: string, kind: string, expectedState: JobState, nextState: JobState, payload: unknown, files: readonly string[]): Promise<JobRecord> {
-    const artifacts = await this.prepareCheckpointArtifacts(jobId, claimToken, jobDir, kind, payload, files);
-    const result = this.options.repository.commitStageOwned({ jobId, claimToken, expectedState, nextState, artifacts, deleteKinds: [`checkpoint_temp_${kind}`] }); await this.options.crashHook?.("afterStageCommit", kind); return result;
+  private async commitCheckpoint(jobId: string, claimToken: string, jobDir: string, kind: string, expectedState: JobState, nextState: JobState, payload: unknown, files: readonly string[], signal: AbortSignal): Promise<JobRecord> {
+    const prepared = await this.prepareCheckpointArtifacts(jobId, claimToken, jobDir, kind, payload, files, signal);
+    const result = this.options.repository.commitStageOwned({ jobId, claimToken, expectedState, nextState, artifacts: prepared.artifacts, deleteKinds: [prepared.tempKind] }); await this.options.crashHook?.("afterStageCommit", kind); return result;
   }
-  private async commitCheckpointArtifacts(jobId: string, claimToken: string, jobDir: string, kind: string, payload: unknown, files: readonly string[]): Promise<void> {
-    const artifacts = await this.prepareCheckpointArtifacts(jobId, claimToken, jobDir, kind, payload, files); this.options.repository.commitArtifactsOwned(jobId, claimToken, artifacts, [`checkpoint_temp_${kind}`]);
+  private async commitCheckpointArtifacts(jobId: string, claimToken: string, jobDir: string, kind: string, payload: unknown, files: readonly string[], signal: AbortSignal): Promise<void> {
+    const prepared = await this.prepareCheckpointArtifacts(jobId, claimToken, jobDir, kind, payload, files, signal); this.options.repository.commitArtifactsOwned(jobId, claimToken, prepared.artifacts, [prepared.tempKind]);
   }
-  private async prepareCheckpointArtifacts(jobId: string, claimToken: string, jobDir: string, kind: string, payload: unknown, files: readonly string[]): Promise<OwnedArtifactInput[]> {
-    this.options.repository.assertOwnership(jobId, claimToken); const marker = path.join(jobDir, `.checkpoint-${kind}-${claimToken}.json`); const temporary = path.join(jobDir, `.checkpoint-${kind}.tmp-${randomUUID()}`); const bytes = JSON.stringify(payload);
-    this.options.repository.putArtifactOwned(jobId, claimToken, { kind: `checkpoint_temp_${kind}`, path: temporary, metadata: { retained: false } });
+  private async prepareCheckpointArtifacts(jobId: string, claimToken: string, jobDir: string, kind: string, payload: unknown, files: readonly string[], signal: AbortSignal): Promise<{ artifacts: OwnedArtifactInput[]; tempKind: string }> {
+    const nonce = randomUUID(); this.options.repository.assertOwnership(jobId, claimToken); const marker = path.join(jobDir, `.checkpoint-${kind}-${claimToken}-${nonce}.json`); const temporary = path.join(jobDir, `.checkpoint-${kind}.tmp-${nonce}`); const bytes = JSON.stringify(payload); const tempKind = `checkpoint_temp_${kind}_${nonce}`;
+    this.options.repository.putArtifactOwned(jobId, claimToken, { kind: tempKind, path: temporary, metadata: { retained: false } });
     const handle = await open(temporary, "wx", 0o600); try { await handle.writeFile(bytes, "utf8"); await handle.sync(); } finally { await handle.close(); }
-    this.options.repository.assertOwnership(jobId, claimToken); await rename(temporary, marker); this.options.repository.assertOwnership(jobId, claimToken); this.options.repository.putArtifactOwned(jobId, claimToken, { kind: `checkpoint_temp_${kind}`, path: marker, metadata: { retained: false } }); await this.options.crashHook?.("afterMarkerRename", kind);
+    this.options.repository.assertOwnership(jobId, claimToken); await rename(temporary, marker); this.options.repository.relocateArtifactOwned(jobId, claimToken, tempKind, temporary, marker); await this.options.crashHook?.("afterMarkerRename", kind);
     const fileArtifacts: OwnedArtifactInput[] = []; const fileKinds: string[] = [];
-    for (let index = 0; index < files.length; index += 1) { const fileKind = `${kind}_file_${index}`; fileKinds.push(fileKind); const verified = await this.integrity(files[index]!, jobDir); fileArtifacts.push({ kind: fileKind, path: path.resolve(files[index]!), metadata: { integrity: verified, retained: false } }); }
-    const markerIntegrity = await this.integrity(marker, jobDir); return [...fileArtifacts, { kind, path: marker, metadata: { payload, integrity: markerIntegrity, fileKinds, retained: false } }];
+    for (let index = 0; index < files.length; index += 1) { const fileKind = `${kind}_file_${index}`; fileKinds.push(fileKind); const verified = await this.integrity(files[index]!, jobDir, signal); fileArtifacts.push({ kind: fileKind, path: path.resolve(files[index]!), metadata: { integrity: verified, retained: false } }); }
+    const markerIntegrity = await this.integrity(marker, jobDir, signal); return { artifacts: [...fileArtifacts, { kind, path: marker, metadata: { payload, integrity: markerIntegrity, fileKinds, retained: false } }], tempKind };
   }
-  private async loadCheckpoint<T>(jobId: string, jobDir: string, kind: string, schema: z.ZodType<T>): Promise<T | undefined> {
+  private async loadCheckpoint<T>(jobId: string, jobDir: string, kind: string, schema: z.ZodType<T>, signal: AbortSignal): Promise<T | undefined> {
     const artifact = this.options.repository.getArtifact(jobId, kind); if (!artifact) return undefined;
     try {
-      const metadata = artifact.metadata as CheckpointMetadata<unknown>; const actual = await this.integrity(artifact.path, jobDir);
+      const metadata = artifact.metadata as CheckpointMetadata<unknown>; const actual = await this.integrity(artifact.path, jobDir, signal);
       if (JSON.stringify(actual) !== JSON.stringify(metadata.integrity)) return undefined;
+      if (actual.size > 64 * 1024 * 1024) return undefined;
       const disk = JSON.parse(await readFile(artifact.path, "utf8")); if (JSON.stringify(disk) !== JSON.stringify(metadata.payload)) return undefined;
-      for (const fileKind of metadata.fileKinds ?? []) { const file = this.options.repository.getArtifact(jobId, fileKind); if (!file) return undefined; const integrity = (file.metadata as { integrity?: Integrity }).integrity; if (!integrity || JSON.stringify(await this.integrity(file.path, jobDir)) !== JSON.stringify(integrity)) return undefined; }
+      for (const fileKind of metadata.fileKinds ?? []) { const file = this.options.repository.getArtifact(jobId, fileKind); if (!file) return undefined; const integrity = (file.metadata as { integrity?: Integrity }).integrity; if (!integrity || JSON.stringify(await this.integrity(file.path, jobDir, signal)) !== JSON.stringify(integrity)) return undefined; }
       return adapterValue(schema, metadata.payload);
-    } catch { return undefined; }
+    } catch (error) {
+      if (signal.aborted || (error instanceof AppError && error.code === "JOB_CANCELLED")) throw error;
+      return undefined;
+    }
   }
-  private async integrity(file: string, jobDir: string): Promise<Integrity> {
-    const lexical = path.resolve(file); const resolved = await realpath(lexical); const stats = await lstat(lexical); const relative = path.relative(jobDir, resolved);
-    if (!stats.isFile() || stats.isSymbolicLink() || relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new AppError({ code: "ADAPTER_OUTPUT_INVALID", retryable: false, publicMessage: "Stage file is outside the private job directory" });
-    const data = await readFile(lexical); return { sha256: createHash("sha256").update(data).digest("hex"), size: stats.size, dev: stats.dev, ino: stats.ino };
-  }
+  private async integrity(file: string, jobDir: string, signal: AbortSignal): Promise<Integrity> { return streamFileIntegrity(file, jobDir, signal); }
   private async ensureJobDirectory(jobId: string): Promise<string> {
     const root = path.resolve(this.options.cacheRoot); const rootReal = await realpath(root); const rootStats = await lstat(root);
     if (!rootStats.isDirectory() || rootStats.isSymbolicLink() || rootReal !== root) throw new AppError({ code: "CACHE_ROOT_UNSAFE", retryable: false, publicMessage: "Cache root must be a real directory" });
