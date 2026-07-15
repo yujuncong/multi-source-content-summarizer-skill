@@ -43,4 +43,10 @@ describe("public web connector", () => {
     const controller = new AbortController(); const cancelled = connector.inspect({ source: "https://example.com/a", signal: controller.signal }).catch((error) => error); controller.abort();
     await expect(cancelled).resolves.toMatchObject({ code: "WEB_ABORTED", retryable: false });
   });
+
+  it("cancels response bodies on redirects and terminal early exits", async () => {
+    let cancelled = 0; const body = () => new ReadableStream({ cancel() { cancelled += 1; } }); let call = 0;
+    const connector = new WebConnector({ transport: fake(async () => { call += 1; return call === 1 ? new Response(body(), { status: 302, headers: { location: "https://example.com/final" } }) : new Response(body(), { status: 401, headers: { "content-type": "text/html" } }); }) });
+    await expect(connector.inspect({ source: "https://example.com/start", signal: new AbortController().signal })).rejects.toMatchObject({ code: "WEB_POLICY_BLOCKED" }); expect(cancelled).toBe(2);
+  });
 });
