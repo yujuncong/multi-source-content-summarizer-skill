@@ -8,15 +8,16 @@
   },
   "bin": {
     "mscs": "./dist/cli.js",
-    "mscs-mcp": "./dist/mcp-cli.js"
+    "mscs-mcp": "./dist/bin/mcp.js",
+    "mscs-worker": "./dist/bin/worker.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",
     "setup": "tsx src/cli.ts setup",
     "doctor": "tsx src/cli.ts doctor",
-    "mcp": "tsx src/mcp-cli.ts",
-    "worker": "tsx src/cli.ts worker",
+    "mcp": "tsx src/bin/mcp.ts",
+    "worker": "tsx src/bin/worker.ts",
     "digest": "tsx src/cli.ts digest"
   },
   "dependencies": {

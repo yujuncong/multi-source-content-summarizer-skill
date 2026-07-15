@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
-import { runCli, runMcpCli } from "../../src/cli-runtime.js";
+import { runCli } from "../../src/cli-runtime.js";
 import { ScriptedPromptIo } from "../../src/cli/prompts.js";
 
 function captureIo() {
@@ -26,7 +26,8 @@ describe("CLI entrypoints", () => {
 
     expect(packageJson.bin).toEqual({
       mscs: "./dist/cli.js",
-      "mscs-mcp": "./dist/mcp-cli.js",
+      "mscs-mcp": "./dist/bin/mcp.js",
+      "mscs-worker": "./dist/bin/worker.js",
     });
   });
 
@@ -187,11 +188,10 @@ describe("CLI entrypoints", () => {
     }
   });
 
-  it("fails clearly when the MCP transport is not implemented", () => {
-    const capture = captureIo();
-
-    expect(runMcpCli([], capture.io)).not.toBe(0);
-    expect(capture.output).toEqual([]);
-    expect(capture.errors.join("\n")).toContain("MCP transport is not implemented or configured.");
+  it.each(["mcp", "worker"])("keeps %s stdout clean and exits nonzero on async bootstrap errors", (entrypoint) => {
+    const packageRoot = path.resolve(new URL("../..", import.meta.url).pathname.replace(/^\/(?:([A-Za-z]:))/, "$1").replace(/%20/g, " "));
+    const environment = { ...process.env }; delete environment.MSCS_RUNTIME_MODULE;
+    const result = spawnSync(process.execPath, ["--import", "tsx", `src/bin/${entrypoint}.ts`], { cwd: packageRoot, env: environment, encoding: "utf8" });
+    expect(result.status).toBe(1); expect(result.stdout).toBe(""); expect(result.stderr).not.toBe("");
   });
 });
