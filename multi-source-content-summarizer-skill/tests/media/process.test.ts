@@ -50,6 +50,12 @@ describe("MediaProcessor", () => {
     expect(sanitizeProcessError("token=super-secret failed")).toBe("token=[redacted] failed");
   });
 
+  it("redacts the complete static Authorization Bearer value", () => {
+    const sanitized = sanitizeProcessError("Authorization: Bearer TOPSECRET密钥\nnext=safe");
+    expect(sanitized).toBe("Authorization=[redacted] next=safe");
+    expect(sanitized).not.toMatch(/Bearer|TOPSECRET|密钥/);
+  });
+
   it("parses real PTS and scene scores from FFmpeg metadata", () => {
     expect(parseSceneMetadata("frame:0 pts:123 pts_time:1.25\nlavfi.scene_score=0.427\nframe:1 pts:900 pts_time:9\nlavfi.scene_score=0.81\n")).toEqual([
       { timestampMs: 1_250, sceneScore: 0.427 },
@@ -121,6 +127,29 @@ describe("MediaProcessor", () => {
     expect(error.publicMessage).toContain("Authorization=[redacted]");
     expect(error.publicMessage).not.toMatch(/Bearer|SSSS|密钥/);
     expect(Buffer.byteLength(error.publicMessage)).toBeLessThan(256);
+  });
+
+  it.each([
+    { label: "Bearer", prefix: "Authorization: Bearer ", terminator: "\n" },
+    { label: "token", prefix: "token=", terminator: " " },
+    { label: "URL", prefix: "https://", terminator: " " },
+  ])("retains only bounded sanitizer state for unterminated $label chunks", async ({ prefix, terminator }) => {
+    const states: Array<{ pendingBytes: number; outputBytes: number }> = [];
+    const spawn = () => {
+      const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill(): boolean };
+      child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => true;
+      queueMicrotask(() => {
+        child.stderr.emit("data", prefix);
+        for (let index = 0; index < 32; index += 1) child.stderr.emit("data", "密".repeat(8_192));
+        child.stderr.emit("data", `${terminator}safe`); child.emit("close", 1, null);
+      });
+      return child;
+    };
+    const error = await runProcess("ffmpeg", [], { spawn, stderrLimitBytes: 64, timeoutMs: 1_000, onSanitizerState: (state) => states.push(state) }).catch((value: unknown) => value);
+    expect(states.length).toBeGreaterThan(30);
+    expect(Math.max(...states.map((state) => state.pendingBytes))).toBeLessThanOrEqual(64);
+    expect(Math.max(...states.map((state) => state.outputBytes))).toBeLessThanOrEqual(64);
+    expect(error.publicMessage).not.toContain("密");
   });
 
   it("normalizes a synchronous spawn failure without exposing its cause", async () => {

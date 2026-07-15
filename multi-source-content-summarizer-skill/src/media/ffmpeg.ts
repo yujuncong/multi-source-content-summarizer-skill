@@ -20,9 +20,11 @@ export interface RunProcessOptions {
   sensitivePaths?: readonly string[];
   signal?: AbortSignal;
   timeoutMs?: number;
+  onSanitizerState?: (state: SanitizerState) => void;
 }
 export interface ProcessResult { stdout: string; stderr: string; sceneMetadata: SceneMetadata[]; sceneMetadataOverflow: boolean }
 export interface SceneMetadata { timestampMs: number; sceneScore: number }
+export interface SanitizerState { pendingBytes: number; outputBytes: number }
 
 function boundedAppend(current: string, chunk: string, limit: number): string {
   const combined = Buffer.concat([Buffer.from(current), Buffer.from(chunk)]);
@@ -39,6 +41,7 @@ export function sanitizeProcessError(value: string, sensitivePaths: readonly str
     if (sensitivePath) clean = clean.replace(new RegExp(escapeRegExp(sensitivePath), "gi"), "[path]");
   }
   return clean
+    .replace(/\bauthorization\s*[=:]\s*[^\r\n,;]*/gi, "Authorization=[redacted]")
     .replace(/\b(token|api[_-]?key|secret|password|authorization)\s*[=:]\s*[^\s,;]+/gi, "$1=[redacted]")
     .replace(/https?:\/\/[^\s]+/gi, "[url]")
     .replace(/[\r\n\t]+/g, " ").trim();
@@ -49,24 +52,26 @@ class StreamingErrorSanitizer {
   private urlActive = false;
   private pending = "";
   private output = "";
-  constructor(private readonly limit: number, private readonly paths: readonly string[]) {}
+  constructor(private readonly limit: number, private readonly paths: readonly string[], private readonly observer?: (state: SanitizerState) => void) {}
   push(chunk: Buffer | string): void {
     this.pending += String(chunk);
     this.drain(false);
+    this.observe();
   }
+  private observe(): void { this.observer?.({ pendingBytes: Buffer.byteLength(this.pending), outputBytes: Buffer.byteLength(this.output) }); }
   private append(value: string): void { this.output = boundedAppend(this.output, value.replace(/[\r\n\t]+/g, " "), this.limit); }
   private drain(final: boolean): void {
     while (this.pending) {
       if (this.secretTerminator) {
         const end = this.pending.search(this.secretTerminator);
-        if (end < 0) { if (final) this.pending = ""; return; }
+        if (end < 0) { this.pending = ""; return; }
         this.secretTerminator = undefined;
         this.pending = this.pending.slice(end);
         continue;
       }
       if (this.urlActive) {
         const end = this.pending.search(/\s/);
-        if (end < 0) { if (final) this.pending = ""; return; }
+        if (end < 0) { this.pending = ""; return; }
         this.urlActive = false;
         this.pending = this.pending.slice(end);
         continue;
@@ -101,7 +106,7 @@ class StreamingErrorSanitizer {
       this.secretTerminator = match.label?.toLowerCase() === "authorization" ? /[\r\n,;]/ : /[\s,;]/;
     }
   }
-  value(): string { this.drain(true); return this.output.trim(); }
+  value(): string { this.drain(true); this.observe(); return this.output.trim(); }
 }
 
 class SceneMetadataCollector {
@@ -148,7 +153,7 @@ export async function runProcess(binary: string, args: readonly string[], option
   if (options.signal?.aborted) throw new AppError({ code: "MEDIA_PROCESS_ABORTED", retryable: false, publicMessage: "Media processing was cancelled" });
   return await new Promise<ProcessResult>((resolve, reject) => {
     let stdout = ""; let settled = false;
-    const sanitizer = new StreamingErrorSanitizer(stderrLimit, options.sensitivePaths ?? []);
+    const sanitizer = new StreamingErrorSanitizer(stderrLimit, options.sensitivePaths ?? [], options.onSanitizerState);
     const sceneCollector = new SceneMetadataCollector();
     let child: SpawnedProcess;
     try {
