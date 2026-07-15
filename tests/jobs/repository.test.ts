@@ -166,6 +166,14 @@ describe("JobRepository", () => {
     expect(firstRepository.get(created.id)).toMatchObject({ state: "acquiring" });
   });
 
+  it("allows only explicit backward recovery transitions and rejects arbitrary rewinds", () => {
+    const { repository } = createRepository(); const job = repository.create(fixtureJob()); const claim = repository.claimNext({ workerId: "recovery" })!;
+    expect(() => repository.rewindOwned(job.id, claim.claimToken, "completed")).toThrow(/recovery|rewind|transition/i);
+    expect(() => repository.rewindOwned(job.id, claim.claimToken, "queued")).toThrow(/recovery|rewind|transition/i);
+    repository.transitionOwned(job.id, claim.claimToken, "transcribing"); repository.transitionOwned(job.id, claim.claimToken, "analyzing");
+    expect(repository.rewindOwned(job.id, claim.claimToken, "transcribing")).toMatchObject({ state: "transcribing" });
+  });
+
   it("marks a digest date only once", () => {
     const { repository } = createRepository();
 

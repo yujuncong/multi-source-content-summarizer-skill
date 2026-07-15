@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -16,7 +16,7 @@ import type {
 } from "../../src/domain/contracts.js";
 import { AppError } from "../../src/domain/errors.js";
 import { JobRepository } from "../../src/jobs/repository.js";
-import { JobWorker, type WorkerPipeline } from "../../src/jobs/worker.js";
+import { JobWorker, streamFileIntegrity, type WorkerPipeline } from "../../src/jobs/worker.js";
 
 const databases: ReturnType<typeof openDatabase>[] = [];
 
@@ -104,8 +104,10 @@ describe("JobWorker", () => {
   it("recovers a crash after marker rename without committing a false checkpoint", async () => {
     const value = fixture(); let crashed = false;
     const crashing = new JobWorker({ repository: value.repository, cacheRoot: value.cacheRoot, pipeline: value.pipeline, workerId: "rename-crash", retry: { maxAttempts: 2, baseDelayMs: 1 }, crashHook: (phase, stage) => { if (!crashed && phase === "afterMarkerRename" && stage === "transcript") { crashed = true; throw new AppError({ code: "SIMULATED_CRASH", retryable: true, publicMessage: "simulated crash" }); } } });
-    await expect(crashing.runOnce(new AbortController().signal)).rejects.toBeDefined(); expect(value.repository.getArtifact(value.job.id, "transcript")).toBeUndefined(); value.repository.retry(value.job.id); await value.worker.runOnce(new AbortController().signal);
-    expect(value.calls.filter((call) => call === "acquire")).toHaveLength(1); expect(value.calls.filter((call) => call === "transcribe")).toHaveLength(2); expect(value.repository.listArtifacts(value.job.id).some((item) => item.kind.startsWith("checkpoint_temp_"))).toBe(false);
+    await expect(crashing.runOnce(new AbortController().signal)).rejects.toBeDefined(); expect(value.repository.getArtifact(value.job.id, "transcript")).toBeUndefined(); value.repository.retry(value.job.id);
+    const manager = new CacheManager({ cacheRoot: value.cacheRoot, repository: value.repository }); value.pipeline.cleanup = async ({ jobId, retainedPaths }) => { await manager.cleanupJob(jobId, retainedPaths); }; await value.worker.runOnce(new AbortController().signal);
+    expect(value.calls.filter((call) => call === "acquire")).toHaveLength(1); expect(value.calls.filter((call) => call === "transcribe")).toHaveLength(2); expect(value.repository.listArtifacts(value.job.id).filter((item) => item.kind.startsWith("checkpoint_temp_")).every((item) => !existsSync(item.path))).toBe(true);
+    expect(readdirSync(path.join(value.cacheRoot, value.job.id))).toEqual([]);
   });
 
   it("cancels through AbortSignal and never publishes or cleans up", async () => {
@@ -197,5 +199,43 @@ describe("JobWorker", () => {
     expect(existsSync(retained)).toBe(true); expect(readdirSync(path.join(value.cacheRoot, value.job.id))).toEqual([]);
     expect(value.repository.listArtifacts(value.job.id).map((item) => item.kind)).toEqual(expect.arrayContaining(["acquired_file_0", "transcript_file_0", "transcript_file_1", "frames_file_0"]));
     expect(value.repository.listArtifacts(value.job.id).filter((item) => item.kind !== "cache_dir").every((item) => !existsSync(item.path))).toBe(true);
+  });
+
+  it("keeps a published job completed while retrying cleanup without reprocessing or republishing", async () => {
+    const value = fixture(); let cleanups = 0; value.pipeline.cleanup = async () => { cleanups += 1; if (cleanups === 1) throw new AppError({ code: "CLEANUP_INTERRUPTED", retryable: true, publicMessage: "cleanup interrupted" }); };
+    await expect(value.worker.runOnce(new AbortController().signal)).rejects.toMatchObject({ code: "CLEANUP_PENDING" });
+    expect(value.repository.get(value.job.id)).toMatchObject({ state: "completed", cleanupStatus: "pending" }); const before = [...value.calls];
+    await value.worker.runOnce(new AbortController().signal); expect(value.repository.get(value.job.id)).toMatchObject({ state: "completed", cleanupStatus: "done" });
+    expect(value.calls.filter((call) => call === "publish")).toHaveLength(1); expect(value.calls.filter((call) => call === "acquire")).toHaveLength(1); expect(value.calls.slice(before.length)).toEqual([]); expect(cleanups).toBe(2);
+  });
+
+  it("retries cleanup after files were already deleted without repeating publish", async () => {
+    const value = fixture(); const manager = new CacheManager({ cacheRoot: value.cacheRoot, repository: value.repository }); let crashed = false;
+    value.pipeline.cleanup = async ({ jobId, retainedPaths }) => { await manager.cleanupJob(jobId, retainedPaths); if (!crashed) { crashed = true; throw new AppError({ code: "SIMULATED_CLEANUP_CRASH", retryable: true, publicMessage: "simulated cleanup crash" }); } };
+    await expect(value.worker.runOnce(new AbortController().signal)).rejects.toMatchObject({ code: "CLEANUP_PENDING" }); expect(readdirSync(path.join(value.cacheRoot, value.job.id))).toEqual([]);
+    await value.worker.runOnce(new AbortController().signal); expect(value.calls.filter((call) => call === "publish")).toHaveLength(1); expect(value.repository.get(value.job.id)).toMatchObject({ state: "completed", cleanupStatus: "done" });
+  });
+
+  it("resumes an idempotent cleanup after only some registered files were deleted", async () => {
+    const value = fixture(); const manager = new CacheManager({ cacheRoot: value.cacheRoot, repository: value.repository }); let attempts = 0;
+    value.pipeline.cleanup = async ({ jobId, retainedPaths }) => {
+      attempts += 1;
+      if (attempts === 1) {
+        const firstFile = value.repository.listArtifacts(jobId).find((item) => item.kind !== "cache_dir" && existsSync(item.path));
+        expect(firstFile).toBeDefined(); unlinkSync(firstFile!.path);
+        throw new AppError({ code: "SIMULATED_MID_CLEANUP_CRASH", retryable: true, publicMessage: "simulated mid-cleanup crash" });
+      }
+      await manager.cleanupJob(jobId, retainedPaths);
+    };
+    await expect(value.worker.runOnce(new AbortController().signal)).rejects.toMatchObject({ code: "CLEANUP_PENDING" });
+    expect(value.repository.get(value.job.id)).toMatchObject({ state: "completed", cleanupStatus: "pending" });
+    await value.worker.runOnce(new AbortController().signal);
+    expect(readdirSync(path.join(value.cacheRoot, value.job.id))).toEqual([]); expect(value.calls.filter((call) => call === "publish")).toHaveLength(1); expect(value.repository.get(value.job.id)).toMatchObject({ state: "completed", cleanupStatus: "done" });
+  });
+
+  it("streams integrity for a large sparse artifact and supports cancellation", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "mscs-stream-hash-")); const large = path.join(root, "large.bin"); writeFileSync(large, ""); truncateSync(large, 64 * 1024 * 1024);
+    await expect(streamFileIntegrity(large, root, new AbortController().signal)).resolves.toMatchObject({ size: 64 * 1024 * 1024, sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    const cancelled = new AbortController(); cancelled.abort(); await expect(streamFileIntegrity(large, root, cancelled.signal)).rejects.toMatchObject({ code: "JOB_CANCELLED" });
   });
 });

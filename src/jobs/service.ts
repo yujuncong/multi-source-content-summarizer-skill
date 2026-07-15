@@ -12,7 +12,7 @@ const descriptorSchema = z.object({
   version: z.object({ hash: z.string().max(512).optional(), etag: z.string().max(512).optional(), modifiedAt: z.string().max(128).optional(), sizeBytes: z.number().int().nonnegative().optional(), id: z.string().max(512).optional() }).strict().optional(),
 }).strict();
 
-export interface PublicJob { id: string; state: JobState; checkpoint: JobState | null; attempts: number; nextAttemptAt: string | null; createdAt: string; updatedAt: string; source: SourceDescriptor; request: JobRequest; versionHash: string; error: { code: string; retryable: boolean; message: string } | null }
+export interface PublicJob { id: string; state: JobState; checkpoint: JobState | null; cleanupStatus: "none" | "pending" | "done"; attempts: number; nextAttemptAt: string | null; createdAt: string; updatedAt: string; source: SourceDescriptor; request: JobRequest; versionHash: string; error: { code: string; retryable: boolean; message: string } | null }
 export interface CleanupService { cleanup(jobId: string, signal: AbortSignal): Promise<{ deferredUntil: string | null }> }
 export interface DigestService {
   preview(date: string, signal: AbortSignal): Promise<{ digestId: string; date: string; itemCount: number }>;
@@ -65,6 +65,6 @@ export class JobService {
   private publicJob(job: JobRecord): PublicJob {
     const persisted = job.error as { code?: unknown; retryable?: unknown; publicMessage?: unknown } | null;
     const error = persisted && typeof persisted.code === "string" && typeof persisted.retryable === "boolean" && typeof persisted.publicMessage === "string" ? { code: persisted.code, retryable: persisted.retryable, message: persisted.publicMessage } : null;
-    return { id: job.id, state: job.state, checkpoint: job.checkpoint, attempts: job.attempts, nextAttemptAt: job.nextAttemptAt, createdAt: job.createdAt, updatedAt: job.updatedAt, source: safeSource(job.source), request: job.request, versionHash: job.versionHash, error };
+    return { id: job.id, state: job.state, checkpoint: job.checkpoint, cleanupStatus: job.cleanupStatus, attempts: job.attempts, nextAttemptAt: job.nextAttemptAt, createdAt: job.createdAt, updatedAt: job.updatedAt, source: safeSource(job.source), request: job.request, versionHash: job.versionHash, error };
   }
 }
