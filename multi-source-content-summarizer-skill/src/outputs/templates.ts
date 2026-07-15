@@ -17,7 +17,7 @@ export function safeMarkdown(value: string): string {
     .replace(/([\\`*_[\]{}()#+\-.!|~=^$])/g, "\\$1");
 }
 export function timestamp(value: number | undefined): string {
-  if (value === undefined) return "无时间戳";
+  if (value === undefined || !Number.isFinite(value) || value < 0) throw new TypeError("Evidence timestamp must be finite and non-negative");
   const seconds = Math.floor(value / 1_000); const hours = Math.floor(seconds / 3_600); const minutes = Math.floor((seconds % 3_600) / 60);
   return [hours, minutes, seconds % 60].map((part) => String(part).padStart(2, "0")).join(":");
 }
