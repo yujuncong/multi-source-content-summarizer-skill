@@ -11,7 +11,7 @@ export interface CacheRepository {
   listArtifacts(jobId: string): readonly RegisteredArtifact[];
   setFailedCacheExpiry(jobId: string, expiresAt: string): void;
 }
-export type CacheRacePhase = "afterArtifactValidation" | "afterQuarantine";
+export type CacheRacePhase = "beforeQuarantine" | "afterArtifactValidation" | "afterQuarantine";
 export interface CacheManagerOptions { cacheRoot: string; repository: CacheRepository; now?: () => Date; raceHook?: (phase: CacheRacePhase, path: string) => void | Promise<void> }
 export interface CleanupResult { deleted: string[]; deferredUntil: string | null }
 interface Identity { dev: number; ino: number }
@@ -20,11 +20,17 @@ function isNestedOrEqual(child: string, root: string): boolean {
   const relative = path.relative(root, child);
   return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
 }
+function isStrictlyNested(child: string, root: string): boolean { return child !== root && isNestedOrEqual(child, root); }
 function identity(stats: { dev: number; ino: number }): Identity { return { dev: stats.dev, ino: stats.ino }; }
 function sameIdentity(left: Identity, right: Identity): boolean { return left.dev === right.dev && left.ino === right.ino; }
 function pathKey(value: string): string {
   const resolved = path.resolve(value);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+function validJobId(value: string): boolean {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value) || value.endsWith(".") || value.endsWith(" ")) return false;
+  const device = value.split(".", 1)[0]!.toUpperCase();
+  return !/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/.test(device);
 }
 function parseIso(value: string | null, label: string): Date {
   if (!value || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) throw new AppError({ code: "CACHE_STATE_INVALID", retryable: false, publicMessage: `${label} must be a valid UTC ISO timestamp` });
@@ -37,6 +43,7 @@ export class CacheManager {
   constructor(private readonly options: CacheManagerOptions) {}
 
   async cleanupJob(jobId: string, retainedPaths: readonly string[]): Promise<CleanupResult> {
+    if (!validJobId(jobId)) throw new AppError({ code: "CACHE_PATH_ESCAPE", retryable: false, publicMessage: "Cleanup job identifier is unsafe" });
     const lexicalRoot = path.resolve(this.options.cacheRoot);
     const cacheRoot = await realpath(lexicalRoot);
     const rootStats = await lstat(lexicalRoot);
@@ -54,13 +61,15 @@ export class CacheManager {
       throw new AppError({ code: "CACHE_PUBLISHING_UNVERIFIED", retryable: false, publicMessage: "Publishing must be verified before cache cleanup" });
     }
 
-    if (!jobId || path.basename(jobId) !== jobId) throw new AppError({ code: "CACHE_PATH_ESCAPE", retryable: false, publicMessage: "Cleanup job identifier is unsafe" });
     const lexicalJob = path.join(lexicalRoot, jobId);
     const jobReal = await realpath(lexicalJob);
-    if (!isNestedOrEqual(jobReal, cacheRoot)) throw new AppError({ code: "CACHE_PATH_ESCAPE", retryable: false, publicMessage: "Owned job directory escapes the cache root" });
+    if (!isStrictlyNested(jobReal, cacheRoot)) throw new AppError({ code: "CACHE_PATH_ESCAPE", retryable: false, publicMessage: "Owned job directory escapes the cache root" });
     const jobStats = await lstat(lexicalJob);
     if (!jobStats.isDirectory() || jobStats.isSymbolicLink()) throw new AppError({ code: "CACHE_UNSAFE_ARTIFACT", retryable: false, publicMessage: "Cleanup requires a manager-owned job directory" });
     const jobIdentity = identity(jobStats);
+    await this.options.raceHook?.("beforeQuarantine", lexicalJob);
+    await this.assertIdentity(lexicalRoot, rootIdentity, cacheRoot);
+    await this.assertIdentity(lexicalJob, jobIdentity, jobReal);
     const quarantine = await mkdtemp(path.join(jobReal, ".cleanup-"));
     const quarantineIdentity = identity(await lstat(quarantine));
     const retained = new Set(retainedPaths.map(pathKey));

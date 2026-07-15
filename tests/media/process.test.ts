@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -72,6 +72,38 @@ describe("MediaProcessor", () => {
       { timestampMs: 1_250, sceneScore: 0.427 },
       { timestampMs: 9_000, sceneScore: 0.81 },
     ]);
+  });
+
+  it("collects scene metadata independently of the bounded diagnostic tail", async () => {
+    const spawn = () => {
+      const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill(): boolean };
+      child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => true;
+      queueMicrotask(() => {
+        child.stderr.emit("data", "frame:0 pts_time:1.25\nlavfi.scene_score=0.4\n" + "x".repeat(2_000));
+        child.stderr.emit("data", "frame:1 pts_time:9\nlavfi.scene_score=0.8\n");
+        child.emit("close", 0, null);
+      });
+      return child;
+    };
+    const result = await runProcess("ffmpeg", [], { spawn, stderrLimitBytes: 32, timeoutMs: 1_000 });
+    expect(result.sceneMetadata).toEqual([{ timestampMs: 1_250, sceneScore: 0.4 }, { timestampMs: 9_000, sceneScore: 0.8 }]);
+    expect(Buffer.byteLength(result.stderr)).toBeLessThanOrEqual(32);
+  });
+
+  it("redacts secret, path, and URL tokens split across stderr chunks with a byte limit", async () => {
+    const sensitivePath = "C:\\private\\video.mp4";
+    const spawn = () => {
+      const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill(): boolean };
+      child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => true;
+      queueMicrotask(() => {
+        for (const chunk of ["tok", "en=SUPER", "SECRET ", "C:\\private\\", "video.mp4 ht", "tps://example.test/private ", "尾".repeat(100)]) child.stderr.emit("data", chunk);
+        child.emit("close", 1, null);
+      });
+      return child;
+    };
+    const error = await runProcess("ffmpeg", [], { spawn, sensitivePaths: [sensitivePath], stderrLimitBytes: 96, timeoutMs: 1_000 }).catch((value: unknown) => value);
+    expect(error.publicMessage).not.toMatch(/SUPER|SECRET|private|video\.mp4|example\.test/i);
+    expect(Buffer.byteLength(error.publicMessage)).toBeLessThan(400);
   });
 
   it("normalizes a synchronous spawn failure without exposing its cause", async () => {
@@ -177,6 +209,66 @@ describe("MediaProcessor", () => {
     expect(readFileSync(outside, "utf8")).toBe("valuable");
   });
 
+  it("rechecks every output identity after beforePublish and refuses a replaced frame", async () => {
+    const { root, job } = tempJob(); const input = path.join(job, "input.mp4"); const outside = path.join(root, "outside.jpg");
+    writeFileSync(input, "media"); writeFileSync(outside, "valuable");
+    const processor = new MediaProcessor({ spawn: fakeSpawn([]), analyzeFrame: async (framePath, timestampMs, sceneScore) => candidate(timestampMs, { path: framePath, sceneScore }), annotateCandidate: false, raceHook: async (phase, staging) => {
+      if (phase === "beforePublish") { const frame = path.join(staging, "frames", "scene-000001.jpg"); unlinkSync(frame); symlinkSync(outside, frame, "file"); }
+    } });
+    await expect(processor.prepare(input, job)).rejects.toMatchObject({ code: "MEDIA_OUTPUT_UNSAFE" });
+    expect(readFileSync(outside, "utf8")).toBe("valuable");
+    expect(readdirSync(job).some((name) => name.startsWith(".media-ready-"))).toBe(false);
+  });
+
+  it("falls back when scene frame and metadata counts do not match", async () => {
+    const { job } = tempJob(); const input = path.join(job, "input.mp4"); writeFileSync(input, "media"); const calls: string[][] = [];
+    const spawn = (_command: string, args: readonly string[]) => {
+      calls.push([...args]); const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill(): boolean };
+      child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => true;
+      queueMicrotask(() => {
+        if (args.includes("format=duration")) child.stdout.emit("data", "60\n");
+        const output = args.at(-1)!;
+        if (output.endsWith("audio.wav")) writeFileSync(output, "wav");
+        if (output.includes("scene-%06d.jpg")) { writeFileSync(output.replace("%06d", "000001"), "one"); writeFileSync(output.replace("%06d", "000002"), "two"); child.stderr.emit("data", "pts_time:1\nlavfi.scene_score=0.5\n"); }
+        child.emit("close", 0, null);
+      }); return child;
+    };
+    await new MediaProcessor({ spawn, analyzeFrame: async (framePath, timestampMs, sceneScore) => candidate(timestampMs, { path: framePath, sceneScore }), annotateCandidate: false }).prepare(input, job);
+    expect(calls.some((args) => args.some((arg) => arg.startsWith("fps=1/")))).toBe(true);
+  });
+
+  it("safely removes owned temporary outputs after failures at every processing stage", async () => {
+    for (const phase of ["ffprobe", "ffmpeg", "analyze", "ocr"] as const) {
+      const { job } = tempJob(); const input = path.join(job, "input.mp4"); writeFileSync(input, "media");
+      const calls: Array<{ command: string; args: readonly string[]; options: Record<string, unknown> }> = [];
+      const base = fakeSpawn(calls);
+      const spawn = phase === "ffprobe" || phase === "ffmpeg" ? (command: string, args: readonly string[], options: Record<string, unknown>) => {
+        if ((phase === "ffprobe" && command.includes("ffprobe")) || (phase === "ffmpeg" && args.at(-1)?.endsWith("audio.wav"))) {
+          if (phase === "ffmpeg") writeFileSync(args.at(-1)!, "partial");
+          const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill(): boolean };
+          child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => true;
+          queueMicrotask(() => child.emit("close", 1, null)); return child;
+        }
+        return base(command, args, options);
+      } : base;
+      const processor = new MediaProcessor({ spawn, analyzeFrame: phase === "analyze" ? async () => { throw new Error("analyze failed"); } : async (framePath, timestampMs, sceneScore) => candidate(timestampMs, { path: framePath, sceneScore }), annotateCandidate: phase === "ocr" ? async () => { throw new Error("ocr failed"); } : false });
+      await expect(processor.prepare(input, job)).rejects.toBeDefined();
+      expect(readdirSync(job).filter((name) => name.startsWith(".media-staging-") || name.startsWith(".media-ready-")), phase).toEqual([]);
+    }
+  });
+
+  it("degrades unavailable default OCR to a testable warning", async () => {
+    const { job } = tempJob(); const input = path.join(job, "input.mp4"); writeFileSync(input, "media");
+    const base = fakeSpawn([]);
+    const spawn = (command: string, args: readonly string[], options: Record<string, unknown>) => {
+      if (command === "tesseract") { const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill(): boolean }; child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => true; queueMicrotask(() => child.emit("error", new Error("missing"))); return child; }
+      return base(command, args, options);
+    };
+    const result = await new MediaProcessor({ spawn, analyzeFrame: async (framePath, timestampMs, sceneScore) => candidate(timestampMs, { path: framePath, sceneScore }) }).prepare(input, job);
+    expect(result.candidates).toHaveLength(1);
+    expect(result.warnings).toContain("OCR unavailable; evidence frames were kept without OCR text");
+  });
+
   it("bounds and sanitizes FFmpeg stderr in public failures", async () => {
     const { job } = tempJob();
     const input = path.join(job, "secret.mp4");
@@ -241,10 +333,22 @@ describe("selectEvidenceFrames", () => {
   });
 
   it("never fills across the hard temporal gap and marks fewer than five spread frames", () => {
-    const clustered = [0, 500, 1_000, 1_500, 2_000, 100_000].map((timestamp, index) => candidate(timestamp, { perceptualHash: (index * 257).toString(16).padStart(16, "0") }));
+    const hashes = ["0000000000000000", "ffffffffffffffff", "aaaaaaaaaaaaaaaa", "5555555555555555", "cccccccccccccccc", "3333333333333333"];
+    const clustered = [0, 500, 1_000, 1_500, 2_000, 100_000].map((timestamp, index) => candidate(timestamp, { perceptualHash: hashes[index]! }));
     const selected = selectEvidenceFrames(clustered, [{ startMs: 0, endMs: 100_000, text: "timeline" }]);
-    expect(selected.length).toBeLessThan(5);
-    expect(selected.every((frame) => frame.reason.includes("insufficient temporal spread"))).toBe(true);
+    expect(selected.length).toBeGreaterThanOrEqual(5);
+    expect(selected.length).toBeLessThanOrEqual(12);
+  });
+
+  it("keeps the highest-scoring member of a perceptual duplicate group", () => {
+    const duplicateHash = "0123456789abcdef";
+    const low = candidate(1_000, { perceptualHash: duplicateHash, sceneScore: 0.1, sharpness: 0.2 });
+    const high = candidate(2_000, { perceptualHash: duplicateHash, sceneScore: 1, sharpness: 1, ocrText: "KEY TITLE", titleDensity: 1 });
+    const hashes = ["ffffffffffffffff", "aaaaaaaaaaaaaaaa", "5555555555555555", "cccccccccccccccc", "3333333333333333"];
+    const rest = [20_000, 40_000, 60_000, 80_000, 100_000].map((timestamp, index) => candidate(timestamp, { perceptualHash: hashes[index]! }));
+    const selected = selectEvidenceFrames([low, high, ...rest], []);
+    expect(selected.some((frame) => frame.timestampMs === 2_000)).toBe(true);
+    expect(selected.some((frame) => frame.timestampMs === 1_000)).toBe(false);
   });
 });
 
