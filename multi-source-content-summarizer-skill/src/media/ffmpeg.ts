@@ -21,12 +21,15 @@ export interface RunProcessOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
 }
-export interface ProcessResult { stdout: string; stderr: string }
+export interface ProcessResult { stdout: string; stderr: string; sceneMetadata: SceneMetadata[]; sceneMetadataOverflow: boolean }
 export interface SceneMetadata { timestampMs: number; sceneScore: number }
 
 function boundedAppend(current: string, chunk: string, limit: number): string {
-  const combined = current + chunk;
-  return combined.length <= limit ? combined : combined.slice(-limit);
+  const combined = Buffer.concat([Buffer.from(current), Buffer.from(chunk)]);
+  if (combined.length <= limit) return combined.toString("utf8");
+  let start = combined.length - limit;
+  while (start < combined.length && (combined[start]! & 0xc0) === 0x80) start += 1;
+  return combined.subarray(start).toString("utf8");
 }
 function escapeRegExp(value: string): string { return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
 
@@ -43,30 +46,83 @@ export function sanitizeProcessError(value: string, sensitivePaths: readonly str
 
 class StreamingErrorSanitizer {
   private secretActive = false;
+  private urlActive = false;
+  private pending = "";
   private output = "";
   constructor(private readonly limit: number, private readonly paths: readonly string[]) {}
   push(chunk: Buffer | string): void {
-    let value = String(chunk);
-    while (value) {
+    this.pending += String(chunk);
+    this.drain(false);
+  }
+  private append(value: string): void { this.output = boundedAppend(this.output, value.replace(/[\r\n\t]+/g, " "), this.limit); }
+  private drain(final: boolean): void {
+    while (this.pending) {
       if (this.secretActive) {
-        const end = value.search(/[\s,;]/);
-        if (end < 0) return;
+        const end = this.pending.search(/[\s,;]/);
+        if (end < 0) { if (final) this.pending = ""; return; }
         this.secretActive = false;
-        value = value.slice(end);
+        this.pending = this.pending.slice(end);
+        continue;
       }
-      const match = /\b(token|api[_-]?key|secret|password|authorization)\s*[=:]\s*/i.exec(value);
-      if (!match || match.index === undefined) {
-        this.output = boundedAppend(this.output, sanitizeProcessError(value, this.paths), this.limit);
-        return;
+      if (this.urlActive) {
+        const end = this.pending.search(/\s/);
+        if (end < 0) { if (final) this.pending = ""; return; }
+        this.urlActive = false;
+        this.pending = this.pending.slice(end);
+        continue;
       }
-      this.output = boundedAppend(this.output, sanitizeProcessError(value.slice(0, match.index), this.paths) + `${match[1]}=[redacted]`, this.limit);
-      value = value.slice(match.index + match[0].length);
-      const end = value.search(/[\s,;]/);
-      if (end < 0) { this.secretActive = true; return; }
-      value = value.slice(end);
+      const candidates: Array<{ start: number; end: number; kind: "path" | "secret" | "url"; label?: string }> = [];
+      const lower = this.pending.toLowerCase();
+      for (const sensitivePath of this.paths) {
+        if (!sensitivePath) continue;
+        const start = lower.indexOf(sensitivePath.toLowerCase());
+        if (start >= 0) candidates.push({ start, end: start + sensitivePath.length, kind: "path" });
+      }
+      const secret = /\b(token|api[_-]?key|secret|password|authorization)\s*[=:]\s*/i.exec(this.pending);
+      if (secret?.index !== undefined) candidates.push({ start: secret.index, end: secret.index + secret[0].length, kind: "secret", label: secret[1] });
+      const url = /https?:\/\//i.exec(this.pending);
+      if (url?.index !== undefined) candidates.push({ start: url.index, end: url.index + url[0].length, kind: "url" });
+      candidates.sort((a, b) => a.start - b.start || b.end - a.end);
+      const match = candidates[0];
+      if (!match) {
+        if (final) { this.append(sanitizeProcessError(this.pending, this.paths)); this.pending = ""; return; }
+        const carry = Math.max(32, ...this.paths.map((value) => value.length));
+        const flushLength = Math.max(0, this.pending.length - carry);
+        if (!flushLength) return;
+        this.append(this.pending.slice(0, flushLength));
+        this.pending = this.pending.slice(flushLength);
+        continue;
+      }
+      this.append(this.pending.slice(0, match.start));
+      this.pending = this.pending.slice(match.end);
+      if (match.kind === "path") { this.append("[path]"); continue; }
+      if (match.kind === "url") { this.append("[url]"); this.urlActive = true; continue; }
+      this.append(`${match.label}=[redacted]`);
+      this.secretActive = true;
     }
   }
-  value(): string { return this.output.trim(); }
+  value(): string { this.drain(true); return this.output.trim(); }
+}
+
+class SceneMetadataCollector {
+  private pending = "";
+  private timestampMs: number | undefined;
+  readonly items: SceneMetadata[] = [];
+  overflow = false;
+  push(chunk: Buffer | string): void {
+    this.pending += String(chunk);
+    const tokens = /\b(?:pts_time[:=]([0-9]+(?:\.[0-9]+)?)|lavfi\.scene_score=([0-9]+(?:\.[0-9]+)?))/g;
+    let consumed = 0;
+    for (const token of this.pending.matchAll(tokens)) {
+      consumed = (token.index ?? 0) + token[0].length;
+      if (token[1] !== undefined) this.timestampMs = Math.round(Number(token[1]) * 1000);
+      if (token[2] !== undefined && this.timestampMs !== undefined) {
+        if (this.items.length < 10_000) this.items.push({ timestampMs: this.timestampMs, sceneScore: Number(token[2]) }); else this.overflow = true;
+        this.timestampMs = undefined;
+      }
+    }
+    this.pending = this.pending.slice(consumed).slice(-512);
+  }
 }
 
 export function parseSceneMetadata(stderr: string): SceneMetadata[] {
@@ -93,6 +149,7 @@ export async function runProcess(binary: string, args: readonly string[], option
   return await new Promise<ProcessResult>((resolve, reject) => {
     let stdout = ""; let settled = false;
     const sanitizer = new StreamingErrorSanitizer(stderrLimit, options.sensitivePaths ?? []);
+    const sceneCollector = new SceneMetadataCollector();
     let child: SpawnedProcess;
     try {
       child = spawn(binary, [...args], { shell: false, windowsHide: true });
@@ -106,12 +163,12 @@ export async function runProcess(binary: string, args: readonly string[], option
     const timer = setTimeout(() => fail(new AppError({ code: "MEDIA_PROCESS_TIMEOUT", retryable: true, publicMessage: "Media processing timed out" })), timeoutMs);
     options.signal?.addEventListener("abort", abort, { once: true });
     child.stdout.on("data", (chunk) => { stdout = boundedAppend(stdout, String(chunk), stdoutLimit); });
-    child.stderr.on("data", (chunk) => sanitizer.push(chunk));
+    child.stderr.on("data", (chunk) => { sanitizer.push(chunk); sceneCollector.push(chunk); });
     child.once("error", (cause) => fail(new AppError({ code: "MEDIA_TOOL_UNAVAILABLE", retryable: false, publicMessage: "Media processing tool could not be started", cause })));
     child.once("close", (code, signal) => {
       if (settled) return; settled = true; cleanup();
       const stderr = sanitizer.value();
-      if (code === 0) { resolve({ stdout, stderr }); return; }
+      if (code === 0) { resolve({ stdout, stderr, sceneMetadata: sceneCollector.items, sceneMetadataOverflow: sceneCollector.overflow }); return; }
       reject(new AppError({ code: "MEDIA_PROCESS_FAILED", retryable: false, publicMessage: `Media processing failed${signal ? ` (${signal})` : ""}${stderr ? `: ${stderr.slice(-256)}` : ""}` }));
     });
   });

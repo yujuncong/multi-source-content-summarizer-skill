@@ -25,6 +25,12 @@ function repository(overrides: Partial<CacheRepository> = {}): CacheRepository {
 }
 
 describe("CacheManager", () => {
+  it.each([".", "..", "job/child", "job\\child", "C:drive", "CON", "nul.txt", "LPT1"])('rejects unsafe job identifier "%s"', async (jobId) => {
+    const { root } = fixture();
+    const manager = new CacheManager({ cacheRoot: root, repository: repository() });
+    await expect(manager.cleanupJob(jobId, [])).rejects.toMatchObject({ code: "CACHE_PATH_ESCAPE" });
+  });
+
   it("deletes only exact registered files after publishing is verified", async () => {
     const { root, artifact, job } = fixture();
     const unregistered = path.join(job, "keep.txt"); writeFileSync(unregistered, "keep");
@@ -105,5 +111,14 @@ describe("CacheManager", () => {
     } });
     await expect(manager.cleanupJob("job-1", [])).rejects.toMatchObject({ code: "CACHE_PATH_RACE" });
     expect(readFileSync(outsideFile, "utf8")).toBe("outside");
+  });
+
+  it("rechecks root and job identities immediately before creating quarantine", async () => {
+    const { parent, root, job, artifact } = fixture(); const original = `${job}-original`; const outside = path.join(parent, "outside-job"); mkdirSync(outside); writeFileSync(path.join(outside, "audio.wav"), "outside");
+    const manager = new CacheManager({ cacheRoot: root, repository: repository({ listArtifacts: () => [{ path: artifact }] }), raceHook: async (phase) => {
+      if ((phase as string) === "beforeQuarantine") { renameSync(job, original); symlinkSync(outside, job, "junction"); }
+    } });
+    await expect(manager.cleanupJob("job-1", [])).rejects.toMatchObject({ code: "CACHE_PATH_RACE" });
+    expect(readFileSync(path.join(outside, "audio.wav"), "utf8")).toBe("outside");
   });
 });
