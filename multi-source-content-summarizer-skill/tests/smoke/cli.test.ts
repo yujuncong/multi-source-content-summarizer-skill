@@ -194,4 +194,10 @@ describe("CLI entrypoints", () => {
     const result = spawnSync(process.execPath, ["--import", "tsx", `src/bin/${entrypoint}.ts`], { cwd: packageRoot, env: environment, encoding: "utf8" });
     expect(result.status).toBe(1); expect(result.stdout).toBe(""); expect(result.stderr).not.toBe("");
   });
+
+  it.each(["mcp", "worker"])("rejects a relative %s runtime bootstrap path without importing it", (entrypoint) => {
+    const packageRoot = path.resolve(new URL("../..", import.meta.url).pathname.replace(/^\/(?:([A-Za-z]:))/, "$1").replace(/%20/g, " "));
+    const result = spawnSync(process.execPath, ["--import", "tsx", `src/bin/${entrypoint}.ts`], { cwd: packageRoot, env: { ...process.env, MSCS_RUNTIME_MODULE: "untrusted-relative.js" }, encoding: "utf8" });
+    expect(result.status).toBe(1); expect(result.stdout).toBe(""); expect(result.stderr).not.toContain("untrusted-relative.js");
+  });
 });

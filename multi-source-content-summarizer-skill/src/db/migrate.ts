@@ -1,11 +1,14 @@
 import type Database from "better-sqlite3";
 
-export function migrate(database: Database.Database): void {
+function migrateUnsafe(database: Database.Database): void {
   database.exec(`
     CREATE TABLE IF NOT EXISTS jobs (
       id TEXT PRIMARY KEY,
       source_key TEXT NOT NULL,
       source_json TEXT NOT NULL,
+      request_json TEXT NOT NULL DEFAULT '{"summaryInstructions":"Summarize the source","obsidian":{"project":"Inbox","tags":[]},"screenshots":{"policy":"key","maxCount":8}}',
+      source_version TEXT NOT NULL DEFAULT 'legacy',
+      version_hash TEXT NOT NULL DEFAULT 'legacy',
       state TEXT NOT NULL,
       checkpoint_state TEXT,
       error_json TEXT,
@@ -16,6 +19,7 @@ export function migrate(database: Database.Database): void {
       expires_at TEXT,
       publishing_verified INTEGER NOT NULL DEFAULT 0,
       worker_token TEXT,
+      worker_id TEXT,
       lease_until TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -64,7 +68,11 @@ export function migrate(database: Database.Database): void {
     expires_at: "TEXT",
     publishing_verified: "INTEGER NOT NULL DEFAULT 0",
     worker_token: "TEXT",
+    worker_id: "TEXT",
     lease_until: "TEXT",
+    request_json: "TEXT NOT NULL DEFAULT '{\"summaryInstructions\":\"Summarize the source\",\"obsidian\":{\"project\":\"Inbox\",\"tags\":[]},\"screenshots\":{\"policy\":\"key\",\"maxCount\":8}}'",
+    source_version: "TEXT NOT NULL DEFAULT 'legacy'",
+    version_hash: "TEXT NOT NULL DEFAULT 'legacy'",
   };
   for (const [name, definition] of Object.entries(additions)) {
     if (!columns.has(name)) database.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${definition}`);
@@ -75,5 +83,13 @@ export function migrate(database: Database.Database): void {
   if (!artifactColumns.has("metadata_json")) {
     database.exec("ALTER TABLE artifacts ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'");
   }
+  database.exec("DELETE FROM artifacts WHERE rowid NOT IN (SELECT MAX(rowid) FROM artifacts GROUP BY job_id, kind)");
   database.exec("CREATE UNIQUE INDEX IF NOT EXISTS artifacts_job_kind_unique ON artifacts(job_id, kind)");
+  database.exec(`CREATE TABLE IF NOT EXISTS pending_job_requests (
+    id TEXT PRIMARY KEY, pending_key TEXT NOT NULL UNIQUE, request_json TEXT NOT NULL, created_at TEXT NOT NULL
+  )`);
+}
+
+export function migrate(database: Database.Database): void {
+  database.transaction(() => migrateUnsafe(database))();
 }

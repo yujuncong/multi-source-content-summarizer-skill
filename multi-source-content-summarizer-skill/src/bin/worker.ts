@@ -1,16 +1,12 @@
 #!/usr/bin/env node
 
-import path from "node:path";
-import { pathToFileURL } from "node:url";
-
 import type { JobWorker } from "../jobs/worker.js";
+import { trustedRuntimeModuleUrl } from "./runtime-module.js";
 
 interface RuntimeModule { createMscsRuntime?: () => Promise<{ worker: JobWorker }> | { worker: JobWorker } }
 
 export async function runWorkerMain(environment: NodeJS.ProcessEnv = process.env): Promise<void> {
-  const modulePath = environment.MSCS_RUNTIME_MODULE;
-  if (!modulePath) throw new Error("MSCS_RUNTIME_MODULE is required");
-  const runtimeModule = await import(pathToFileURL(path.resolve(modulePath)).href) as RuntimeModule;
+  const runtimeModule = await import(await trustedRuntimeModuleUrl(environment.MSCS_RUNTIME_MODULE)) as RuntimeModule;
   if (typeof runtimeModule.createMscsRuntime !== "function") throw new Error("Runtime module does not export createMscsRuntime");
   const runtime = await runtimeModule.createMscsRuntime(); if (!runtime?.worker) throw new Error("Runtime module did not provide a worker");
   const controller = new AbortController(); const stop = () => controller.abort(); process.once("SIGINT", stop); process.once("SIGTERM", stop);

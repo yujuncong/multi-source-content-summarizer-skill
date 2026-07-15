@@ -1,10 +1,11 @@
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
 import { openDatabase } from "../../src/db/database.js";
+import { CacheManager } from "../../src/cache/manager.js";
 import type {
   AcquiredSource,
   FrameEvidence,
@@ -54,8 +55,8 @@ function fixture(overrides: Partial<WorkerPipeline> = {}) {
       calls.push("acquire");
       const media = path.join(targetDir, "video.mp4"); writeFileSync(media, "video"); return { descriptor: value, files: [media] };
     },
-    transcribe: async ({ signal }) => { expect(signal).toBeInstanceOf(AbortSignal); calls.push("transcribe"); return transcript; },
-    analyze: async ({ signal }) => { expect(signal).toBeInstanceOf(AbortSignal); calls.push("analyze"); return frames; },
+    transcribe: async ({ signal }) => { expect(signal).toBeInstanceOf(AbortSignal); calls.push("transcribe"); return { transcript, files: [] }; },
+    analyze: async ({ signal, targetDir }) => { expect(signal).toBeInstanceOf(AbortSignal); calls.push("analyze"); const frame = path.join(targetDir, "frame.jpg"); writeFileSync(frame, "frame"); return { frames: [{ ...frames[0]!, path: frame }], files: [frame] }; },
     summarize: async ({ signal }) => { expect(signal).toBeInstanceOf(AbortSignal); calls.push("summarize"); return summary; },
     publish: async ({ signal, jobId, versionHash }) => { expect(signal).toBeInstanceOf(AbortSignal); expect(jobId).toMatch(/^[0-9a-f-]{36}$/); expect(versionHash).toMatch(/^sha256:[0-9a-f]{64}$/); calls.push("publish"); return receipt; },
     cleanup: async ({ publishingVerified }) => { expect(publishingVerified).toBe(true); calls.push("cleanup"); },
@@ -77,7 +78,7 @@ describe("JobWorker", () => {
       "queued->acquiring", "acquiring->transcribing", "transcribing->analyzing",
       "analyzing->summarizing", "summarizing->publishing", "publishing->completed",
     ]);
-    expect(value.repository.listArtifacts(value.job.id).map((artifact) => artifact.kind)).toEqual(["cache_dir", "source_file_0", "acquired", "transcript", "frames", "summary", "publish_receipt"]);
+    expect(value.repository.listArtifacts(value.job.id).map((artifact) => artifact.kind)).toEqual(["cache_dir", "acquired_file_0", "acquired", "transcript", "frames_file_0", "frames", "summary", "publish_receipt"]);
     for (const artifact of value.repository.listArtifacts(value.job.id).filter((item) => item.kind !== "cache_dir")) expect(artifact.path).not.toBe(path.join(value.cacheRoot, value.job.id));
     expect(value.repository.get(value.job.id)).toMatchObject({ state: "completed", publishingVerified: true });
     const cacheArtifact = value.repository.getArtifact(value.job.id, "cache_dir")!;
@@ -85,19 +86,26 @@ describe("JobWorker", () => {
   });
 
   it("restarts after a persisted transcript without downloading or transcribing again", async () => {
-    const value = fixture();
-    value.repository.claimNext({ workerId: "dead-worker", leaseMs: 1, now: new Date(0) });
-    value.repository.putArtifact(value.job.id, "cache_dir", path.join(value.cacheRoot, value.job.id), {});
-    mkdirSync(path.join(value.cacheRoot, value.job.id));
-    const video = path.join(value.cacheRoot, value.job.id, "video.mp4"); writeFileSync(video, "video");
-    value.repository.putArtifact(value.job.id, "acquired", path.join(value.cacheRoot, value.job.id, ".checkpoint-acquired.json"), { descriptor: value.source, files: [video] });
-    value.repository.transition(value.job.id, "transcribing");
-    value.repository.putArtifact(value.job.id, "transcript", path.join(value.cacheRoot, value.job.id), { transcript: value.transcript });
-
-    await value.worker.runOnce(new AbortController().signal);
+    const value = fixture(); let crashed = false;
+    const crashing = new JobWorker({ repository: value.repository, cacheRoot: value.cacheRoot, pipeline: value.pipeline, workerId: "crashing", retry: { maxAttempts: 2, baseDelayMs: 1 }, crashHook: (phase, stage) => { if (!crashed && phase === "afterStageCommit" && stage === "transcript") { crashed = true; throw new AppError({ code: "SIMULATED_CRASH", retryable: true, publicMessage: "simulated crash" }); } } });
+    await expect(crashing.runOnce(new AbortController().signal)).rejects.toBeDefined(); value.calls.length = 0; value.repository.retry(value.job.id); await value.worker.runOnce(new AbortController().signal);
 
     expect(value.calls).toEqual(["analyze", "summarize", "publish", "cleanup"]);
     expect(value.repository.get(value.job.id)?.state).toBe("completed");
+  });
+
+  it("detects a tampered checkpoint marker and safely redoes that stage without reacquiring", async () => {
+    const value = fixture(); let crashed = false;
+    const crashing = new JobWorker({ repository: value.repository, cacheRoot: value.cacheRoot, pipeline: value.pipeline, workerId: "tamper-crash", retry: { maxAttempts: 2, baseDelayMs: 1 }, crashHook: (phase, stage) => { if (!crashed && phase === "afterStageCommit" && stage === "transcript") { crashed = true; throw new AppError({ code: "SIMULATED_CRASH", retryable: true, publicMessage: "simulated crash" }); } } });
+    await expect(crashing.runOnce(new AbortController().signal)).rejects.toBeDefined(); writeFileSync(value.repository.getArtifact(value.job.id, "transcript")!.path, "tampered"); value.calls.length = 0; value.repository.retry(value.job.id);
+    await value.worker.runOnce(new AbortController().signal); expect(value.calls).toEqual(["transcribe", "analyze", "summarize", "publish", "cleanup"]);
+  });
+
+  it("recovers a crash after marker rename without committing a false checkpoint", async () => {
+    const value = fixture(); let crashed = false;
+    const crashing = new JobWorker({ repository: value.repository, cacheRoot: value.cacheRoot, pipeline: value.pipeline, workerId: "rename-crash", retry: { maxAttempts: 2, baseDelayMs: 1 }, crashHook: (phase, stage) => { if (!crashed && phase === "afterMarkerRename" && stage === "transcript") { crashed = true; throw new AppError({ code: "SIMULATED_CRASH", retryable: true, publicMessage: "simulated crash" }); } } });
+    await expect(crashing.runOnce(new AbortController().signal)).rejects.toBeDefined(); expect(value.repository.getArtifact(value.job.id, "transcript")).toBeUndefined(); value.repository.retry(value.job.id); await value.worker.runOnce(new AbortController().signal);
+    expect(value.calls.filter((call) => call === "acquire")).toHaveLength(1); expect(value.calls.filter((call) => call === "transcribe")).toHaveLength(2); expect(value.repository.listArtifacts(value.job.id).some((item) => item.kind.startsWith("checkpoint_temp_"))).toBe(false);
   });
 
   it("cancels through AbortSignal and never publishes or cleans up", async () => {
@@ -106,7 +114,7 @@ describe("JobWorker", () => {
       transcribe: async ({ signal }) => {
         controller.abort();
         signal.throwIfAborted();
-        return [];
+        return { transcript: [], files: [] };
       },
     });
 
@@ -152,12 +160,42 @@ describe("JobWorker", () => {
     expect(value.repository.getArtifact(value.job.id, "acquired")).toBeUndefined();
   });
 
+  it("rejects content whose acquired version no longer matches the inspected job identity", async () => {
+    const value = fixture({ acquire: async ({ source, targetDir }) => { const media = path.join(targetDir, "changed.mp4"); writeFileSync(media, "changed"); return { descriptor: { ...source, version: { hash: "changed" } }, files: [media] }; } });
+    await expect(value.worker.runOnce(new AbortController().signal)).rejects.toMatchObject({ code: "SOURCE_VERSION_CHANGED" }); expect(value.repository.getArtifact(value.job.id, "acquired")).toBeUndefined();
+  });
+
   it("renews ownership during a stage that lasts longer than the lease", async () => {
     let release!: () => void; const gate = new Promise<void>((resolve) => { release = resolve; });
     const value = fixture({ acquire: async ({ source, targetDir }) => { await gate; const media = path.join(targetDir, "slow.mp4"); writeFileSync(media, "video"); return { descriptor: source, files: [media] }; } });
-    const first = new JobWorker({ repository: value.repository, cacheRoot: value.cacheRoot, pipeline: value.pipeline, workerId: "short-a", leaseMs: 15 });
-    const second = new JobWorker({ repository: value.repository, cacheRoot: value.cacheRoot, pipeline: value.pipeline, workerId: "short-b", leaseMs: 15 });
-    const running = first.runOnce(new AbortController().signal); await new Promise((resolve) => setTimeout(resolve, 35));
+    const first = new JobWorker({ repository: value.repository, cacheRoot: value.cacheRoot, pipeline: value.pipeline, workerId: "short-a", leaseMs: 90 });
+    const second = new JobWorker({ repository: value.repository, cacheRoot: value.cacheRoot, pipeline: value.pipeline, workerId: "short-b", leaseMs: 90 });
+    const running = first.runOnce(new AbortController().signal); await new Promise((resolve) => setTimeout(resolve, 200));
     await expect(second.runOnce(new AbortController().signal)).resolves.toBeUndefined(); release(); await expect(running).resolves.toMatchObject({ state: "completed" });
+  });
+
+  it("rejects a stale claimant even when the replacement uses the same workerId", async () => {
+    let release!: () => void; const gate = new Promise<void>((resolve) => { release = resolve; });
+    const value = fixture({ acquire: async ({ source, targetDir }) => { await gate; const media = path.join(targetDir, "stale.mp4"); writeFileSync(media, "video"); return { descriptor: source, files: [media] }; } });
+    const staleWorker = new JobWorker({ repository: value.repository, cacheRoot: value.cacheRoot, pipeline: value.pipeline, workerId: "shared-name", leaseMs: 60_000 });
+    const staleRun = staleWorker.runOnce(new AbortController().signal); await new Promise((resolve) => setTimeout(resolve, 5));
+    const replacement = value.repository.claimNext({ workerId: "shared-name", leaseMs: 60_000, now: new Date(Date.now() + 120_000) });
+    expect(replacement?.claimToken).toBeTruthy(); release();
+    await expect(staleRun).rejects.toMatchObject({ code: "JOB_LEASE_LOST" });
+    expect(() => value.repository.putArtifact(value.job.id, "bypass", path.join(value.cacheRoot, value.job.id), {})).toThrow(/ownership|lease/i);
+    expect(() => value.repository.transition(value.job.id, "transcribing")).toThrow(/ownership|lease/i);
+    expect(value.repository.getArtifact(value.job.id, "acquired")).toBeUndefined(); expect(value.repository.get(value.job.id)?.state).toBe("acquiring");
+  });
+
+  it("deletes every registered temporary stage file while retaining published Obsidian attachments", async () => {
+    const value = fixture(); const retained = path.join(value.root, "obsidian-retained.jpg"); writeFileSync(retained, "published");
+    value.pipeline.transcribe = async ({ targetDir }) => { const audio = path.join(targetDir, "audio.wav"); const chunk = path.join(targetDir, "chunk-1.wav"); writeFileSync(audio, "audio"); writeFileSync(chunk, "chunk"); return { transcript: value.transcript, files: [audio, chunk] }; };
+    value.pipeline.publish = async () => ({ ...value.receipt, retainedAttachments: [retained] });
+    const manager = new CacheManager({ cacheRoot: value.cacheRoot, repository: value.repository });
+    value.pipeline.cleanup = async ({ jobId, retainedPaths, publishingVerified }) => { expect(publishingVerified).toBe(true); await manager.cleanupJob(jobId, retainedPaths); };
+    await value.worker.runOnce(new AbortController().signal);
+    expect(existsSync(retained)).toBe(true); expect(readdirSync(path.join(value.cacheRoot, value.job.id))).toEqual([]);
+    expect(value.repository.listArtifacts(value.job.id).map((item) => item.kind)).toEqual(expect.arrayContaining(["acquired_file_0", "transcript_file_0", "transcript_file_1", "frames_file_0"]));
+    expect(value.repository.listArtifacts(value.job.id).filter((item) => item.kind !== "cache_dir").every((item) => !existsSync(item.path))).toBe(true);
   });
 });
