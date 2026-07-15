@@ -174,6 +174,15 @@ describe("JobRepository", () => {
     expect(repository.rewindOwned(job.id, claim.claimToken, "transcribing")).toMatchObject({ state: "transcribing" });
   });
 
+  it("gates cleanup retries independently and preserves the publishing checkpoint when reclaimed", () => {
+    const { repository } = createRepository(); const job = repository.create(fixtureJob()); const base = new Date(); const claim = repository.claimNext({ workerId: "publisher", now: base })!;
+    repository.transitionOwned(job.id, claim.claimToken, "transcribing"); repository.transitionOwned(job.id, claim.claimToken, "analyzing"); repository.transitionOwned(job.id, claim.claimToken, "summarizing"); repository.transitionOwned(job.id, claim.claimToken, "publishing"); repository.completePublishingOwned(job.id, claim.claimToken, []);
+    repository.recordCleanupFailureOwned(job.id, claim.claimToken, new AppError({ code: "CLEANUP_TEMP", retryable: true, publicMessage: "temporary cleanup error" }), 10_000); repository.releaseClaim(job.id, claim.claimToken);
+    expect(repository.claimNext({ workerId: "too-early", now: base })).toBeUndefined();
+    const retry = repository.claimNext({ workerId: "cleanup", now: new Date(base.getTime() + 20_000) })!;
+    expect(retry).toMatchObject({ state: "completed", checkpoint: "publishing", cleanupStatus: "pending", cleanupAttempts: 1 });
+  });
+
   it("marks a digest date only once", () => {
     const { repository } = createRepository();
 

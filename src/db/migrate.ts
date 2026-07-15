@@ -11,6 +11,9 @@ function migrateUnsafe(database: Database.Database): void {
       version_hash TEXT NOT NULL DEFAULT 'legacy',
       cleanup_status TEXT NOT NULL DEFAULT 'none',
       cleanup_retained_json TEXT NOT NULL DEFAULT '[]',
+      cleanup_attempts INTEGER NOT NULL DEFAULT 0,
+      cleanup_next_attempt_at TEXT,
+      cleanup_error_json TEXT,
       state TEXT NOT NULL,
       checkpoint_state TEXT,
       error_json TEXT,
@@ -77,6 +80,9 @@ function migrateUnsafe(database: Database.Database): void {
     version_hash: "TEXT NOT NULL DEFAULT 'legacy'",
     cleanup_status: "TEXT NOT NULL DEFAULT 'none'",
     cleanup_retained_json: "TEXT NOT NULL DEFAULT '[]'",
+    cleanup_attempts: "INTEGER NOT NULL DEFAULT 0",
+    cleanup_next_attempt_at: "TEXT",
+    cleanup_error_json: "TEXT",
   };
   for (const [name, definition] of Object.entries(additions)) {
     if (!columns.has(name)) database.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${definition}`);

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, truncate
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { openDatabase } from "../../src/db/database.js";
 import { CacheManager } from "../../src/cache/manager.js";
@@ -16,6 +16,7 @@ import type {
 } from "../../src/domain/contracts.js";
 import { AppError } from "../../src/domain/errors.js";
 import { JobRepository } from "../../src/jobs/repository.js";
+import { runWorkerLoop } from "../../src/jobs/worker-loop.js";
 import { JobWorker, streamFileIntegrity, type WorkerPipeline } from "../../src/jobs/worker.js";
 
 const databases: ReturnType<typeof openDatabase>[] = [];
@@ -103,8 +104,10 @@ describe("JobWorker", () => {
 
   it("recovers a crash after marker rename without committing a false checkpoint", async () => {
     const value = fixture(); let crashed = false;
-    const crashing = new JobWorker({ repository: value.repository, cacheRoot: value.cacheRoot, pipeline: value.pipeline, workerId: "rename-crash", retry: { maxAttempts: 2, baseDelayMs: 1 }, crashHook: (phase, stage) => { if (!crashed && phase === "afterMarkerRename" && stage === "transcript") { crashed = true; throw new AppError({ code: "SIMULATED_CRASH", retryable: true, publicMessage: "simulated crash" }); } } });
-    await expect(crashing.runOnce(new AbortController().signal)).rejects.toBeDefined(); expect(value.repository.getArtifact(value.job.id, "transcript")).toBeUndefined(); value.repository.retry(value.job.id);
+    const crashing = new JobWorker({ repository: value.repository, cacheRoot: value.cacheRoot, pipeline: value.pipeline, workerId: "rename-crash", retry: { maxAttempts: 2, baseDelayMs: 1 }, crashHook: (phase, stage) => { if (!crashed && phase === "afterMarkerRenameBeforeCommit" && stage === "transcript") { crashed = true; throw new AppError({ code: "SIMULATED_CRASH", retryable: true, publicMessage: "simulated crash" }); } } });
+    await expect(crashing.runOnce(new AbortController().signal)).rejects.toBeDefined(); expect(value.repository.getArtifact(value.job.id, "transcript")).toBeUndefined();
+    const candidates = value.repository.listArtifacts(value.job.id).filter((item) => item.kind.includes("candidate_transcript"));
+    expect(candidates).toHaveLength(2); expect(candidates.filter((item) => existsSync(item.path))).toHaveLength(1); value.repository.retry(value.job.id);
     const manager = new CacheManager({ cacheRoot: value.cacheRoot, repository: value.repository }); value.pipeline.cleanup = async ({ jobId, retainedPaths }) => { await manager.cleanupJob(jobId, retainedPaths); }; await value.worker.runOnce(new AbortController().signal);
     expect(value.calls.filter((call) => call === "acquire")).toHaveLength(1); expect(value.calls.filter((call) => call === "transcribe")).toHaveLength(2); expect(value.repository.listArtifacts(value.job.id).filter((item) => item.kind.startsWith("checkpoint_temp_")).every((item) => !existsSync(item.path))).toBe(true);
     expect(readdirSync(path.join(value.cacheRoot, value.job.id))).toEqual([]);
@@ -231,6 +234,30 @@ describe("JobWorker", () => {
     expect(value.repository.get(value.job.id)).toMatchObject({ state: "completed", cleanupStatus: "pending" });
     await value.worker.runOnce(new AbortController().signal);
     expect(readdirSync(path.join(value.cacheRoot, value.job.id))).toEqual([]); expect(value.calls.filter((call) => call === "publish")).toHaveLength(1); expect(value.repository.get(value.job.id)).toMatchObject({ state: "completed", cleanupStatus: "done" });
+  });
+
+  it("production loop continues after a durable stage failure and succeeds at nextAttemptAt", async () => {
+    const value = fixture(); let transcriptions = 0; const errors: string[] = []; const controller = new AbortController(); let sleeps = 0;
+    value.pipeline.transcribe = async () => { transcriptions += 1; if (transcriptions === 1) throw new AppError({ code: "TEMP_TRANSCRIBE", retryable: true, publicMessage: `secret ${value.root}` }); return { transcript: value.transcript, files: [] }; };
+    await runWorkerLoop({ worker: value.worker, signal: controller.signal, writeError: (message) => errors.push(message), sleep: async () => { await new Promise((resolve) => setTimeout(resolve, 3)); sleeps += 1; if (sleeps >= 2) controller.abort(); } });
+    expect(value.repository.get(value.job.id)).toMatchObject({ state: "completed" }); expect(transcriptions).toBe(2); expect(value.calls.filter((call) => call === "publish")).toHaveLength(1);
+    expect(errors.join("\n")).toContain("TEMP_TRANSCRIBE"); expect(errors.join("\n")).not.toContain(value.root); expect(errors.join("\n")).not.toContain("secret");
+  });
+
+  it("production loop retries cleanup with durable bounded backoff and never republishes", async () => {
+    const value = fixture(); let cleanups = 0; const controller = new AbortController(); let sleeps = 0;
+    value.pipeline.cleanup = async () => { cleanups += 1; if (cleanups === 1) throw new AppError({ code: "TEMP_CLEANUP", retryable: true, publicMessage: `secret ${value.root}` }); };
+    await runWorkerLoop({ worker: value.worker, signal: controller.signal, writeError: () => undefined, sleep: async () => { await new Promise((resolve) => setTimeout(resolve, 3)); sleeps += 1; if (sleeps >= 2) controller.abort(); } });
+    expect(value.repository.get(value.job.id)).toMatchObject({ state: "completed", cleanupStatus: "done", cleanupAttempts: 1, cleanupNextAttemptAt: null }); expect(cleanups).toBe(2); expect(value.calls.filter((call) => call === "publish")).toHaveLength(1);
+  });
+
+  it("production loop writes only a sanitized job-error summary to stderr and keeps stdout empty", async () => {
+    const controller = new AbortController(); let runs = 0; const secret = "C:\\private\\source-video.mp4";
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true); const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      await runWorkerLoop({ signal: controller.signal, sleep: async () => undefined, worker: { runOnce: async () => { runs += 1; if (runs === 1) throw new AppError({ code: "../../secret", retryable: true, publicMessage: secret }); controller.abort(); return undefined; } } });
+      expect(stderr.mock.calls.flat().join(" ")).toContain("code=JOB_ERROR"); expect(stderr.mock.calls.flat().join(" ")).not.toContain(secret); expect(stdout).not.toHaveBeenCalled();
+    } finally { stderr.mockRestore(); stdout.mockRestore(); }
   });
 
   it("streams integrity for a large sparse artifact and supports cancellation", async () => {
