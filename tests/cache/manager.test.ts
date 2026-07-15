@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -45,6 +45,24 @@ describe("CacheManager", () => {
     expect(readFileSync(first.artifact, "utf8")).toBe("audio");
   });
 
+  it("matches retained paths using Windows case-insensitive path semantics", async () => {
+    if (process.platform !== "win32") return;
+    const fixtureValue = fixture();
+    const manager = new CacheManager({ cacheRoot: fixtureValue.root, repository: repository({ listArtifacts: () => [{ path: fixtureValue.artifact }] }) });
+    expect((await manager.cleanupJob("job-1", [fixtureValue.artifact.toUpperCase()])).deleted).toEqual([]);
+    expect(readFileSync(fixtureValue.artifact, "utf8")).toBe("audio");
+  });
+
+  it("rejects an initially linked job directory as not manager-owned", async () => {
+    const { root, job, artifact } = fixture();
+    const owned = `${job}-owned`;
+    renameSync(job, owned);
+    symlinkSync(owned, job, "junction");
+    const manager = new CacheManager({ cacheRoot: root, repository: repository({ listArtifacts: () => [{ path: artifact }] }) });
+    await expect(manager.cleanupJob("job-1", [])).rejects.toMatchObject({ code: "CACHE_UNSAFE_ARTIFACT" });
+    expect(readFileSync(path.join(owned, "audio.wav"), "utf8")).toBe("audio");
+  });
+
   it("rejects registered traversal and real paths outside the cache root", async () => {
     const { parent, root } = fixture();
     const outside = path.join(parent, "outside.txt"); writeFileSync(outside, "outside");
@@ -54,12 +72,12 @@ describe("CacheManager", () => {
     expect(readFileSync(outside, "utf8")).toBe("outside");
   });
 
-  it("unlinks a registered symlink without following or recursively deleting its target", async () => {
+  it("rejects a registered symlink without following, moving, or deleting its target", async () => {
     const { parent, root, job } = fixture();
     const outsideDir = path.join(parent, "outside-dir"); mkdirSync(outsideDir); const target = path.join(outsideDir, "valuable.txt"); writeFileSync(target, "valuable");
     const link = path.join(job, "linked"); symlinkSync(outsideDir, link, "junction");
     const manager = new CacheManager({ cacheRoot: root, repository: repository({ listArtifacts: () => [{ path: link }] }) });
-    expect((await manager.cleanupJob("job-1", [])).deleted).toEqual([link]);
+    await expect(manager.cleanupJob("job-1", [])).rejects.toMatchObject({ code: "CACHE_UNSAFE_ARTIFACT" });
     expect(readFileSync(target, "utf8")).toBe("valuable");
   });
 
@@ -70,5 +88,22 @@ describe("CacheManager", () => {
     expect(await manager.cleanupJob("job-1", [])).toEqual({ deleted: [], deferredUntil: "2026-07-16T00:00:00.000Z" });
     expect(setFailedCacheExpiry).toHaveBeenCalledWith("job-1", "2026-07-16T00:00:00.000Z");
     expect(readFileSync(artifact, "utf8")).toBe("audio");
+  });
+
+  it.each(["not-a-date", "2026-07-15", "2026-02-30T00:00:00.000Z"])("rejects invalid failedAt %s without deletion", async (failedAt) => {
+    const { root, artifact } = fixture();
+    const manager = new CacheManager({ cacheRoot: root, repository: repository({ getCleanupJob: () => ({ state: "failed", publishingVerified: false, failedAt, expiresAt: null }), listArtifacts: () => [{ path: artifact }] }) });
+    await expect(manager.cleanupJob("job-1", [])).rejects.toMatchObject({ code: "CACHE_STATE_INVALID" });
+    expect(readFileSync(artifact, "utf8")).toBe("audio");
+  });
+
+  it("fails closed when the owned job directory is replaced after validation", async () => {
+    const { parent, root, job, artifact } = fixture();
+    const original = `${job}-original`; const outside = path.join(parent, "outside-job"); mkdirSync(outside); const outsideFile = path.join(outside, "audio.wav"); writeFileSync(outsideFile, "outside");
+    const manager = new CacheManager({ cacheRoot: root, repository: repository({ listArtifacts: () => [{ path: artifact }] }), raceHook: async (phase) => {
+      if (phase === "afterArtifactValidation") { renameSync(job, original); symlinkSync(outside, job, "junction"); }
+    } });
+    await expect(manager.cleanupJob("job-1", [])).rejects.toMatchObject({ code: "CACHE_PATH_RACE" });
+    expect(readFileSync(outsideFile, "utf8")).toBe("outside");
   });
 });
