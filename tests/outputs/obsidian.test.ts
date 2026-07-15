@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -19,8 +19,8 @@ function fixture() {
     sections: [{ title: "Section [[Ghost]]", body: "Body\n```md\n[[CodeOnly]]\n```", evidence: [{ timestampMs: 1_000, framePath: frame }] }],
     cards: [
       { slug: "alpha", title: "Alpha", summary: "Alpha summary", body: "Alpha body", links: ["beta", "missing", "../escape"], provenance: "extracted", evidence: [{ timestampMs: 1_000, framePath: frame }] },
-      { slug: "beta", title: "Beta", summary: "Beta summary", body: "Beta body", links: [], provenance: "inferred", evidence: [{ sourceQuote: "quoted" }] },
-      { slug: "unused", title: "Unused", summary: "Unused summary", body: "Unused body", links: [], provenance: "ambiguous", evidence: [{ sourceQuote: "quoted" }] },
+      { slug: "beta", title: "Beta", summary: "Beta summary", body: "Beta body", links: [], provenance: "inferred", evidence: [{ timestampMs: 1_000, sourceQuote: "quoted" }] },
+      { slug: "unused", title: "Unused", summary: "Unused summary", body: "Unused body", links: [], provenance: "ambiguous", evidence: [{ timestampMs: 1_000, sourceQuote: "quoted" }] },
     ],
   };
   return { root, vault, frame, source, summary };
@@ -70,6 +70,14 @@ describe("Obsidian output", () => {
     expect(readdirSync(path.dirname(first.sourceNote)).filter((name) => name.endsWith(".md"))).toHaveLength(1);
   });
 
+  it("hashes an existing binary screenshot as raw bytes on idempotent republish", async () => {
+    const value = fixture(); const bytes = Buffer.from([0xff, 0xd8, 0xff, 0x00, 0x80, 0xfe, 0x7f]); writeFileSync(value.frame, bytes);
+    const adapter = createObsidianOutputAdapter({ vaultPath: value.vault }); const input = { source: value.source, summary: value.summary, signal: new AbortController().signal };
+    const first = await adapter.publish(input, { versionHash: "binary-v1" });
+    const second = await adapter.publish(input, { versionHash: "binary-v1" });
+    expect(second).toEqual(first); expect(readFileSync(second.retainedAttachments[0]!)).toEqual(bytes);
+  });
+
   it("keeps every staging artifact strictly under _staging", async () => {
     const value = fixture();
     const receipt = await createObsidianOutputAdapter({ vaultPath: value.vault, staging: true }).publish(
@@ -117,6 +125,32 @@ describe("Obsidian output", () => {
     await expect(adapter.publish({ source: value.source, summary: value.summary, signal: new AbortController().signal }, { versionHash: "v1" })).rejects.toBeDefined();
   });
 
+  it("rejects a byte-identical vault replacement before verification", async () => {
+    const value = fixture(); const moved = path.join(value.root, "original-vault");
+    const adapter = createObsidianOutputAdapter({ vaultPath: value.vault, raceHook: async (phase) => {
+      if (phase === "beforeVerification") { renameSync(value.vault, moved); cpSync(moved, value.vault, { recursive: true }); }
+    } });
+    await expect(adapter.publish({ source: value.source, summary: value.summary, signal: new AbortController().signal }, { versionHash: "v1" })).rejects.toMatchObject({ code: "OBSIDIAN_PATH_RACE" });
+  });
+
+  it("binds verification to generated note bytes and rejects tampering", async () => {
+    const value = fixture();
+    const adapter = createObsidianOutputAdapter({ vaultPath: value.vault, raceHook: async (phase, target) => {
+      if (phase === "beforeVerification") writeFileSync(target, `${readFileSync(target, "utf8")}\ntampered\n`);
+    } });
+    await expect(adapter.publish({ source: value.source, summary: value.summary, signal: new AbortController().signal }, { versionHash: "v1" })).rejects.toMatchObject({ code: "OBSIDIAN_CONTENT_CHANGED" });
+  });
+
+  it("rechecks content hashes on the idempotent fast path", async () => {
+    const value = fixture(); const input = { source: value.source, summary: value.summary, signal: new AbortController().signal };
+    await createObsidianOutputAdapter({ vaultPath: value.vault }).publish(input, { versionHash: "v1" });
+    let changed = false;
+    const duplicate = createObsidianOutputAdapter({ vaultPath: value.vault, raceHook: async (phase) => {
+      if (phase === "beforeVerification" && !changed) { changed = true; const card = path.join(value.vault, "Cards", readdirSync(path.join(value.vault, "Cards"))[0]!); writeFileSync(card, `${readFileSync(card, "utf8")}\ntampered\n`); }
+    } });
+    await expect(duplicate.publish(input, { versionHash: "v1" })).rejects.toMatchObject({ code: "OBSIDIAN_CONTENT_CHANGED" });
+  });
+
   it("verifies copied attachment hashes and rejects unsafe version/frontmatter values", async () => {
     const value = fixture(); const digest = createHash("sha256").update("trusted-frame").digest("hex");
     const receipt = await createObsidianOutputAdapter({ vaultPath: value.vault }).publish({ source: value.source, summary: value.summary, signal: new AbortController().signal }, { versionHash: "v\n---\nowned: true" });
@@ -130,6 +164,14 @@ describe("Obsidian output", () => {
     await expect(createObsidianOutputAdapter({ vaultPath: value.vault }).publish(
       { source: value.source, summary: value.summary, signal: new AbortController().signal }, { versionHash: "v1" },
     )).rejects.toMatchObject({ code: "OBSIDIAN_CONTENT_INVALID" });
+    expect(readdirSync(value.vault)).toEqual([]);
+  });
+
+  it.each([undefined, Number.NaN, -1])("rejects an invalid evidence timestamp %s before creating output", async (timestampMs) => {
+    const value = fixture(); value.summary.cards[0]!.evidence[0] = { timestampMs, framePath: value.frame };
+    await expect(createObsidianOutputAdapter({ vaultPath: value.vault }).publish(
+      { source: value.source, summary: value.summary, signal: new AbortController().signal }, { versionHash: "v1" },
+    )).rejects.toMatchObject({ code: "OBSIDIAN_EVIDENCE_INVALID" });
     expect(readdirSync(value.vault)).toEqual([]);
   });
 });

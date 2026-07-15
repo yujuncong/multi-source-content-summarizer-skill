@@ -10,11 +10,15 @@ import { safeCardSlug, supportedBidirectionalLinks } from "./links.js";
 import { renderCardNote, renderSourceNote } from "./templates.js";
 
 interface Identity { dev: number; ino: number }
+interface BoundDirectory { path: string; real: string; identity: Identity }
+interface PublicationLayout { root: BoundDirectory; sources: BoundDirectory; cards: BoundDirectory; attachments: BoundDirectory }
 export type ObsidianRacePhase = "afterVaultValidation" | "afterAttachmentValidation" | "beforeNoteRename" | "beforeVerification";
 export interface ObsidianOutputOptions { vaultPath: string; staging?: boolean; raceHook?: (phase: ObsidianRacePhase, target: string) => void | Promise<void> }
 
 function identity(stats: { dev: number; ino: number }): Identity { return { dev: stats.dev, ino: stats.ino }; }
 function sameIdentity(a: Identity, b: Identity): boolean { return a.dev === b.dev && a.ino === b.ino; }
+function pathKey(value: string): string { const normalized = path.normalize(value); return process.platform === "win32" ? normalized.toLowerCase() : normalized; }
+function samePath(a: string, b: string): boolean { return pathKey(a) === pathKey(b); }
 function nestedOrEqual(child: string, root: string): boolean { const relative = path.relative(root, child); return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)); }
 function digestText(value: string): string { return createHash("sha256").update(value).digest("hex"); }
 function safeIdentityPart(value: string): string { const clean = value.normalize("NFKC").replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48); return clean || "content"; }
@@ -37,23 +41,26 @@ class ObsidianOutputAdapter implements OutputAdapter {
     this.vault = path.resolve(options.vaultPath);
     try {
       const stats = lstatSync(this.vault); this.vaultReal = realpathSync(this.vault);
-      if (!stats.isDirectory() || stats.isSymbolicLink() || this.vaultReal !== this.vault) throw new Error("not a real directory");
+      if (!stats.isDirectory() || stats.isSymbolicLink() || !samePath(this.vaultReal, this.vault)) throw new Error("not a real directory");
       this.vaultIdentity = identity(stats);
     } catch (cause) { throw new AppError({ code: "OBSIDIAN_PATH_UNSAFE", retryable: false, publicMessage: "Obsidian vault must be a real directory, not a symlink or junction", cause }); }
   }
 
   async publish(input: Parameters<OutputAdapter["publish"]>[0], context: PublishContext): Promise<PublishReceipt> {
     abort(input.signal);
+    const evidence = allEvidence(input);
+    if (evidence.some((item) => item.timestampMs === undefined || !Number.isFinite(item.timestampMs) || item.timestampMs < 0)) throw new AppError({ code: "OBSIDIAN_EVIDENCE_INVALID", retryable: false, publicMessage: "Every Obsidian citation requires a finite, non-negative timestamp" });
     const safeSource = { ...input.source, canonicalUrl: canonicalSourceUrl(input.source.canonicalUrl) };
     if (!context.versionHash || context.versionHash.length > 512 || input.source.contentId.length > 1_024 || input.source.title.length > 4_096) throw new AppError({ code: "OBSIDIAN_CONTENT_INVALID", retryable: false, publicMessage: "Obsidian source metadata is invalid" });
     await this.assertIdentity(this.vault, this.vaultReal, this.vaultIdentity); await this.options.raceHook?.("afterVaultValidation", this.vault); await this.assertIdentity(this.vault, this.vaultReal, this.vaultIdentity);
     const root = this.options.staging ? await this.ensureDirectory(this.vault, "_staging") : this.vault;
     const sources = await this.ensureDirectory(root, "Sources"); const cardsDir = await this.ensureDirectory(root, "Cards"); const attachments = await this.ensureDirectory(root, "attachments");
+    const layout: PublicationLayout = { root: await this.bindDirectory(root), sources: await this.bindDirectory(sources), cards: await this.bindDirectory(cardsDir), attachments: await this.bindDirectory(attachments) };
     const sourceStem = `${input.source.kind}-${safeIdentityPart(input.source.contentId)}-${digestText(`${input.source.kind}:${input.source.contentId}`).slice(0, 10)}`;
     const sourceNote = path.join(sources, `${sourceStem}.md`);
     const cardTargetBySlug = new Map(input.summary.cards.map((card) => [safeCardSlug(card.slug), `Cards/${sourceStem}--${card.slug}`]));
     const cardFiles = input.summary.cards.map((card) => path.join(cardsDir, `${sourceStem}--${card.slug}.md`));
-    const framePaths = [...new Set(allEvidence(input).flatMap((evidence) => evidence.framePath ? [evidence.framePath] : []))];
+    const framePaths = [...new Set(evidence.flatMap((item) => item.framePath ? [item.framePath] : []))];
     const attachmentBySource = new Map<string, string>(); const retainedAttachments: string[] = [];
     for (const frame of framePaths) {
       abort(input.signal); const copied = await this.copyVerifiedAttachment(frame, attachments); attachmentBySource.set(frame, `attachments/${path.basename(copied)}`); if (!retainedAttachments.includes(copied)) retainedAttachments.push(copied);
@@ -63,11 +70,13 @@ class ObsidianOutputAdapter implements OutputAdapter {
     const sourceText = renderSourceNote(renderContext);
     const cardTexts = input.summary.cards.map((card) => renderCardNote(card, renderContext, links.get(card.slug)!));
     const receipt = { sourceNote, cards: cardFiles, retainedAttachments, verified: true } satisfies PublishReceipt;
-    const existing = await this.readIfRegular(sourceNote);
-    if (existing && this.frontmatterVersion(existing) === context.versionHash) { await this.verifyReceipt(receipt, root); return receipt; }
+    const expectedNotes = new Map<string, string>([[sourceNote, digestText(sourceText)], ...cardFiles.map((file, index) => [file, digestText(cardTexts[index]!)] as const)]);
+    const expectedAttachments = new Map<string, string>(); for (const file of retainedAttachments) expectedAttachments.set(file, await hashFile(file));
+    const existing = await this.readIfRegularText(sourceNote);
+    if (existing && this.frontmatterVersion(existing) === context.versionHash) { await this.options.raceHook?.("beforeVerification", sourceNote); await this.verifyReceipt(receipt, root, layout, expectedNotes, expectedAttachments); return receipt; }
     for (let index = 0; index < cardFiles.length; index += 1) await this.atomicWrite(cardFiles[index]!, cardTexts[index]!, cardsDir, input.signal);
     await this.atomicWrite(sourceNote, sourceText, sources, input.signal);
-    await this.options.raceHook?.("beforeVerification", sourceNote); await this.verifyReceipt(receipt, root); return receipt;
+    await this.options.raceHook?.("beforeVerification", sourceNote); await this.verifyReceipt(receipt, root, layout, expectedNotes, expectedAttachments); return receipt;
   }
 
   private async ensureDirectory(root: string, relative: string): Promise<string> {
@@ -75,19 +84,19 @@ class ObsidianOutputAdapter implements OutputAdapter {
     await this.assertSafeDirectory(root);
     try { await mkdir(target); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
     const stats = await lstat(target); const resolved = await realpath(target);
-    if (!stats.isDirectory() || stats.isSymbolicLink() || resolved !== target || !nestedOrEqual(resolved, this.vaultReal)) this.unsafe("Obsidian output directory is unsafe");
+    if (!stats.isDirectory() || stats.isSymbolicLink() || !samePath(resolved, target) || !nestedOrEqual(resolved, this.vaultReal)) this.unsafe("Obsidian output directory is unsafe");
     return target;
   }
 
   private async copyVerifiedAttachment(sourcePath: string, directory: string): Promise<string> {
     const source = path.resolve(sourcePath); let stats;
     try { stats = await lstat(source); } catch (cause) { throw new AppError({ code: "OBSIDIAN_ATTACHMENT_INVALID", retryable: false, publicMessage: "Evidence screenshot is unavailable", cause }); }
-    const resolved = await realpath(source); if (!stats.isFile() || stats.isSymbolicLink() || resolved !== source) this.unsafe("Evidence screenshot must be a real regular file");
+    const resolved = await realpath(source); if (!stats.isFile() || stats.isSymbolicLink() || !samePath(resolved, source)) this.unsafe("Evidence screenshot must be a real regular file");
     const sourceIdentity = identity(stats); const hash = await hashFile(source); await this.options.raceHook?.("afterAttachmentValidation", source);
     await this.assertIdentity(source, resolved, sourceIdentity); await this.assertSafeDirectory(directory);
     const extension = /^\.[A-Za-z0-9]{1,8}$/.test(path.extname(source)) ? path.extname(source).toLowerCase() : ".bin";
-    const target = path.join(directory, `evidence-${hash.slice(0, 12)}${extension}`); const existing = await this.readIfRegular(target);
-    if (existing !== undefined) { if (digestText(existing) !== hash) this.unsafe("Existing attachment hash does not match its name"); return target; }
+    const target = path.join(directory, `evidence-${hash.slice(0, 12)}${extension}`); const existing = await this.hashIfRegular(target);
+    if (existing !== undefined) { if (existing !== hash) this.unsafe("Existing attachment hash does not match its name"); return target; }
     const temporary = path.join(directory, `.${path.basename(target)}.${randomUUID()}.tmp`);
     try {
       await copyFile(source, temporary, constants.COPYFILE_EXCL); await this.assertIdentity(source, resolved, sourceIdentity);
@@ -104,15 +113,27 @@ class ObsidianOutputAdapter implements OutputAdapter {
     finally { await handle?.close().catch(() => undefined); await unlink(temporary).catch(() => undefined); }
   }
 
-  private async verifyReceipt(receipt: PublishReceipt, root: string): Promise<void> {
-    for (const file of [receipt.sourceNote, ...receipt.cards, ...receipt.retainedAttachments]) await this.assertRegularTarget(file, root);
+  private async verifyReceipt(receipt: PublishReceipt, root: string, layout: PublicationLayout, expectedNotes: ReadonlyMap<string, string>, expectedAttachments: ReadonlyMap<string, string>): Promise<void> {
+    await this.assertLayout(layout);
+    for (const [file, hash] of [...expectedNotes, ...expectedAttachments]) await this.readBoundFile(file, root, layout, hash);
     for (const note of [receipt.sourceNote, ...receipt.cards]) {
-      const contents = await readFile(note, "utf8");
+      const contents = (await this.readBoundFile(note, root, layout, expectedNotes.get(note)!)).toString("utf8");
       for (const target of this.extractVaultTargets(contents)) {
         if (target.includes("..") || path.isAbsolute(target)) this.unsafe("Obsidian note contains an unsafe local target");
-        const suffix = path.extname(target) ? "" : ".md"; await this.assertRegularTarget(path.join(root, `${target}${suffix}`), root);
+        const suffix = path.extname(target) ? "" : ".md"; const targetPath = path.join(root, `${target}${suffix}`); const expected = expectedNotes.get(targetPath) ?? expectedAttachments.get(targetPath);
+        if (!expected) this.unsafe("Obsidian note references an unpublished local target");
+        await this.readBoundFile(targetPath, root, layout, expected);
       }
     }
+    await this.assertLayout(layout);
+  }
+
+  private async readBoundFile(file: string, root: string, layout: PublicationLayout, expectedHash: string): Promise<Buffer> {
+    await this.assertLayout(layout); const before = await this.assertRegularTarget(file, root); const data = await readFile(file); const actualHash = createHash("sha256").update(data).digest("hex");
+    const after = await this.assertRegularTarget(file, root); await this.assertLayout(layout);
+    if (!sameIdentity(before, after)) throw new AppError({ code: "OBSIDIAN_PATH_RACE", retryable: false, publicMessage: "Obsidian artifact identity changed during verification" });
+    if (actualHash !== expectedHash) throw new AppError({ code: "OBSIDIAN_CONTENT_CHANGED", retryable: false, publicMessage: "Obsidian artifact content changed during verification" });
+    return data;
   }
 
   private extractVaultTargets(markdown: string): string[] {
@@ -124,9 +145,12 @@ class ObsidianOutputAdapter implements OutputAdapter {
   }
 
   private frontmatterVersion(contents: string): string | undefined { const match = /^---\n[\s\S]*?^version_hash: ("(?:[^"\\]|\\.)*")$/m.exec(contents); if (!match) return undefined; try { return JSON.parse(match[1]!); } catch { return undefined; } }
-  private async readIfRegular(file: string): Promise<string | undefined> { try { const stats = await lstat(file); if (!stats.isFile() || stats.isSymbolicLink() || await realpath(file) !== file) this.unsafe("Existing Obsidian artifact is unsafe"); return await readFile(file, "utf8"); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; } }
-  private async assertSafeDirectory(directory: string): Promise<void> { const stats = await lstat(directory); const resolved = await realpath(directory); if (!stats.isDirectory() || stats.isSymbolicLink() || resolved !== directory || !nestedOrEqual(resolved, this.vaultReal)) this.unsafe("Obsidian output directory identity is unsafe"); await this.assertIdentity(this.vault, this.vaultReal, this.vaultIdentity); }
-  private async assertRegularTarget(file: string, root: string): Promise<void> { const target = path.resolve(file); if (!nestedOrEqual(target, root)) this.unsafe("Obsidian target escapes the publication root"); const stats = await lstat(target); const resolved = await realpath(target); if (!stats.isFile() || stats.isSymbolicLink() || resolved !== target || !nestedOrEqual(resolved, root)) this.unsafe("Obsidian target verification failed"); }
-  private async assertIdentity(file: string, expectedReal: string, expected: Identity): Promise<void> { try { const stats = await lstat(file); const resolved = await realpath(file); if (stats.isSymbolicLink() || resolved !== expectedReal || !sameIdentity(identity(stats), expected)) throw new Error("identity changed"); } catch (cause) { throw new AppError({ code: "OBSIDIAN_PATH_RACE", retryable: false, publicMessage: "Obsidian path identity changed during publishing", cause }); } }
+  private async readIfRegularText(file: string): Promise<string | undefined> { try { const stats = await lstat(file); if (!stats.isFile() || stats.isSymbolicLink() || !samePath(await realpath(file), file)) this.unsafe("Existing Obsidian artifact is unsafe"); return await readFile(file, "utf8"); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; } }
+  private async hashIfRegular(file: string): Promise<string | undefined> { try { const stats = await lstat(file); if (!stats.isFile() || stats.isSymbolicLink() || !samePath(await realpath(file), file)) this.unsafe("Existing Obsidian artifact is unsafe"); return await hashFile(file); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; } }
+  private async bindDirectory(directory: string): Promise<BoundDirectory> { const stats = await lstat(directory); const resolved = await realpath(directory); if (!stats.isDirectory() || stats.isSymbolicLink() || !samePath(resolved, directory)) this.unsafe("Obsidian publication directory is unsafe"); return { path: directory, real: resolved, identity: identity(stats) }; }
+  private async assertLayout(layout: PublicationLayout): Promise<void> { await this.assertIdentity(this.vault, this.vaultReal, this.vaultIdentity); for (const directory of [layout.root, layout.sources, layout.cards, layout.attachments]) await this.assertIdentity(directory.path, directory.real, directory.identity); }
+  private async assertSafeDirectory(directory: string): Promise<void> { const stats = await lstat(directory); const resolved = await realpath(directory); if (!stats.isDirectory() || stats.isSymbolicLink() || !samePath(resolved, directory) || !nestedOrEqual(resolved, this.vaultReal)) this.unsafe("Obsidian output directory identity is unsafe"); await this.assertIdentity(this.vault, this.vaultReal, this.vaultIdentity); }
+  private async assertRegularTarget(file: string, root: string): Promise<Identity> { const target = path.resolve(file); if (!nestedOrEqual(target, root)) this.unsafe("Obsidian target escapes the publication root"); const stats = await lstat(target); const resolved = await realpath(target); if (!stats.isFile() || stats.isSymbolicLink() || !samePath(resolved, target) || !nestedOrEqual(resolved, root)) this.unsafe("Obsidian target verification failed"); return identity(stats); }
+  private async assertIdentity(file: string, expectedReal: string, expected: Identity): Promise<void> { try { const stats = await lstat(file); const resolved = await realpath(file); if (stats.isSymbolicLink() || !samePath(resolved, expectedReal) || !sameIdentity(identity(stats), expected)) throw new Error("identity changed"); } catch (cause) { throw new AppError({ code: "OBSIDIAN_PATH_RACE", retryable: false, publicMessage: "Obsidian path identity changed during publishing", cause }); } }
   private unsafe(message: string): never { throw new AppError({ code: "OBSIDIAN_PATH_UNSAFE", retryable: false, publicMessage: message }); }
 }
