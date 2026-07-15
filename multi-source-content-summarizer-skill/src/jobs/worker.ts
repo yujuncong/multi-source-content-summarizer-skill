@@ -32,7 +32,7 @@ export interface WorkerPipeline {
   cleanup(input: { jobId: string; retainedPaths: readonly string[]; publishingVerified: boolean; signal: AbortSignal }): Promise<void>;
 }
 
-export interface JobWorkerOptions { repository: JobRepository; cacheRoot: string; pipeline: WorkerPipeline; workerId: string; leaseMs?: number; retry?: { maxAttempts?: number; baseDelayMs?: number }; crashHook?: (phase: "afterMarkerRename" | "afterStageCommit", stage: string) => void | Promise<void> }
+export interface JobWorkerOptions { repository: JobRepository; cacheRoot: string; pipeline: WorkerPipeline; workerId: string; leaseMs?: number; retry?: { maxAttempts?: number; baseDelayMs?: number }; crashHook?: (phase: "afterMarkerRenameBeforeCommit" | "afterStageCommit", stage: string) => void | Promise<void> }
 
 function adapterValue<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
@@ -80,8 +80,12 @@ export class JobWorker {
     try { return await this.execute(job, job.claimToken, executionSignal); }
     catch (error) {
       if (leaseLost) throw new AppError({ code: "JOB_LEASE_LOST", retryable: true, publicMessage: "Job ownership was lost", cause: error });
-      const after = this.options.repository.get(job.id); if (after?.state === "completed" && after.cleanupStatus === "pending") throw cleanupPending(error);
       const safe = signal.aborted ? cancelled(signal.reason ?? error) : appError(error);
+      const after = this.options.repository.get(job.id);
+      if (after?.state === "completed" && after.cleanupStatus === "pending") {
+        const delayMs = Math.min(60_000, this.baseDelayMs * 2 ** Math.min(after.cleanupAttempts, 10));
+        this.options.repository.recordCleanupFailureOwned(job.id, job.claimToken, safe, delayMs); throw cleanupPending(safe);
+      }
       const current = this.options.repository.get(job.id);
       if (current && current.state !== "completed" && current.state !== "failed" && current.state !== "cancelled") {
         if (safe.code === "JOB_CANCELLED") this.options.repository.cancelOwned(job.id, job.claimToken);
@@ -152,19 +156,22 @@ export class JobWorker {
   private abort(signal: AbortSignal): void { if (signal.aborted) throw cancelled(signal.reason); }
   private async commitCheckpoint(jobId: string, claimToken: string, jobDir: string, kind: string, expectedState: JobState, nextState: JobState, payload: unknown, files: readonly string[], signal: AbortSignal): Promise<JobRecord> {
     const prepared = await this.prepareCheckpointArtifacts(jobId, claimToken, jobDir, kind, payload, files, signal);
-    const result = this.options.repository.commitStageOwned({ jobId, claimToken, expectedState, nextState, artifacts: prepared.artifacts, deleteKinds: [prepared.tempKind] }); await this.options.crashHook?.("afterStageCommit", kind); return result;
+    const result = this.options.repository.commitStageOwned({ jobId, claimToken, expectedState, nextState, artifacts: prepared.artifacts, deleteKinds: prepared.candidateKinds }); await this.options.crashHook?.("afterStageCommit", kind); return result;
   }
   private async commitCheckpointArtifacts(jobId: string, claimToken: string, jobDir: string, kind: string, payload: unknown, files: readonly string[], signal: AbortSignal): Promise<void> {
-    const prepared = await this.prepareCheckpointArtifacts(jobId, claimToken, jobDir, kind, payload, files, signal); this.options.repository.commitArtifactsOwned(jobId, claimToken, prepared.artifacts, [prepared.tempKind]);
+    const prepared = await this.prepareCheckpointArtifacts(jobId, claimToken, jobDir, kind, payload, files, signal); this.options.repository.commitArtifactsOwned(jobId, claimToken, prepared.artifacts, prepared.candidateKinds);
   }
-  private async prepareCheckpointArtifacts(jobId: string, claimToken: string, jobDir: string, kind: string, payload: unknown, files: readonly string[], signal: AbortSignal): Promise<{ artifacts: OwnedArtifactInput[]; tempKind: string }> {
-    const nonce = randomUUID(); this.options.repository.assertOwnership(jobId, claimToken); const marker = path.join(jobDir, `.checkpoint-${kind}-${claimToken}-${nonce}.json`); const temporary = path.join(jobDir, `.checkpoint-${kind}.tmp-${nonce}`); const bytes = JSON.stringify(payload); const tempKind = `checkpoint_temp_${kind}_${nonce}`;
-    this.options.repository.putArtifactOwned(jobId, claimToken, { kind: tempKind, path: temporary, metadata: { retained: false } });
+  private async prepareCheckpointArtifacts(jobId: string, claimToken: string, jobDir: string, kind: string, payload: unknown, files: readonly string[], signal: AbortSignal): Promise<{ artifacts: OwnedArtifactInput[]; candidateKinds: string[] }> {
+    const nonce = randomUUID(); this.options.repository.assertOwnership(jobId, claimToken); const marker = path.join(jobDir, `.checkpoint-${kind}-${claimToken}-${nonce}.json`); const temporary = path.join(jobDir, `.checkpoint-${kind}.tmp-${nonce}`); const bytes = JSON.stringify(payload); const temporaryKind = `checkpoint_temp_candidate_${kind}_${nonce}`; const markerKind = `checkpoint_marker_candidate_${kind}_${nonce}`; const candidateKinds = [temporaryKind, markerKind];
+    this.options.repository.commitArtifactsOwned(jobId, claimToken, [
+      { kind: temporaryKind, path: temporary, metadata: { retained: false, candidate: "temporary" } },
+      { kind: markerKind, path: marker, metadata: { retained: false, candidate: "marker" } },
+    ]);
     const handle = await open(temporary, "wx", 0o600); try { await handle.writeFile(bytes, "utf8"); await handle.sync(); } finally { await handle.close(); }
-    this.options.repository.assertOwnership(jobId, claimToken); await rename(temporary, marker); this.options.repository.relocateArtifactOwned(jobId, claimToken, tempKind, temporary, marker); await this.options.crashHook?.("afterMarkerRename", kind);
+    this.options.repository.assertOwnership(jobId, claimToken); await rename(temporary, marker); await this.options.crashHook?.("afterMarkerRenameBeforeCommit", kind); this.options.repository.assertOwnership(jobId, claimToken);
     const fileArtifacts: OwnedArtifactInput[] = []; const fileKinds: string[] = [];
     for (let index = 0; index < files.length; index += 1) { const fileKind = `${kind}_file_${index}`; fileKinds.push(fileKind); const verified = await this.integrity(files[index]!, jobDir, signal); fileArtifacts.push({ kind: fileKind, path: path.resolve(files[index]!), metadata: { integrity: verified, retained: false } }); }
-    const markerIntegrity = await this.integrity(marker, jobDir, signal); return { artifacts: [...fileArtifacts, { kind, path: marker, metadata: { payload, integrity: markerIntegrity, fileKinds, retained: false } }], tempKind };
+    const markerIntegrity = await this.integrity(marker, jobDir, signal); return { artifacts: [...fileArtifacts, { kind, path: marker, metadata: { payload, integrity: markerIntegrity, fileKinds, retained: false } }], candidateKinds };
   }
   private async loadCheckpoint<T>(jobId: string, jobDir: string, kind: string, schema: z.ZodType<T>, signal: AbortSignal): Promise<T | undefined> {
     const artifact = this.options.repository.getArtifact(jobId, kind); if (!artifact) return undefined;
