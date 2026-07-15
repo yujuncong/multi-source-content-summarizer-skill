@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -9,7 +9,8 @@ import { MediaProcessor } from "../../src/media/process.js";
 import { analyzeFrame, selectEvidenceFrames, type FrameCandidate } from "../../src/media/frames.js";
 import sharp from "sharp";
 import { createOcrAnnotator } from "../../src/media/ocr.js";
-import { sanitizeProcessError } from "../../src/media/ffmpeg.js";
+import { parseSceneMetadata, runProcess, sanitizeProcessError } from "../../src/media/ffmpeg.js";
+import { createTesseractCliOcrEngine, parseTesseractTsv } from "../../src/media/ocr.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -33,6 +34,11 @@ function fakeSpawn(calls: Array<{ command: string; args: readonly string[]; opti
     child.stderr = new EventEmitter();
     queueMicrotask(() => {
       if (command.includes("ffprobe")) child.stdout.emit("data", Buffer.from("12.5\n"));
+      else {
+        const output = args.at(-1)!;
+        if (output.endsWith("audio.wav")) writeFileSync(output, "wav");
+        if (output.includes("scene-%06d.jpg")) { writeFileSync(output.replace("%06d", "000001"), "frame"); child.stderr.emit("data", "frame:0 pts:25 pts_time:2.5\nlavfi.scene_score=0.7\n"); }
+      }
       child.emit("close", 0, null);
     });
     return child;
@@ -44,20 +50,112 @@ describe("MediaProcessor", () => {
     expect(sanitizeProcessError("token=super-secret failed")).toBe("token=[redacted] failed");
   });
 
+  it("parses real PTS and scene scores from FFmpeg metadata", () => {
+    expect(parseSceneMetadata("frame:0 pts:123 pts_time:1.25\nlavfi.scene_score=0.427\nframe:1 pts:900 pts_time:9\nlavfi.scene_score=0.81\n")).toEqual([
+      { timestampMs: 1_250, sceneScore: 0.427 },
+      { timestampMs: 9_000, sceneScore: 0.81 },
+    ]);
+  });
+
+  it("preserves every scene timestamp through the bounded process wrapper", async () => {
+    const spawn = () => {
+      const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill(): boolean };
+      child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => true;
+      queueMicrotask(() => {
+        child.stderr.emit("data", "frame:0 pts:123 pts_time:1.25\nlavfi.scene_score=0.427\nframe:1 pts:900 pts_time:9\nlavfi.scene_score=0.81\n");
+        child.emit("close", 0, null);
+      });
+      return child;
+    };
+    const result = await runProcess("ffmpeg", [], { spawn, timeoutMs: 1_000 });
+    expect(parseSceneMetadata(result.stderr)).toEqual([
+      { timestampMs: 1_250, sceneScore: 0.427 },
+      { timestampMs: 9_000, sceneScore: 0.81 },
+    ]);
+  });
+
+  it("normalizes a synchronous spawn failure without exposing its cause", async () => {
+    const spawn = () => { throw new Error("could not open C:\\private\\token=SUPERSECRET"); };
+    const error = await runProcess("ffmpeg", [], { spawn, timeoutMs: 1_000 }).catch((value: unknown) => value);
+    expect(error).toMatchObject({ code: "MEDIA_TOOL_UNAVAILABLE", publicMessage: "Media processing tool could not be started" });
+    expect(error.publicMessage).not.toContain("SUPERSECRET");
+  });
+
+  it("kills a hung process on timeout and normalizes the failure", async () => {
+    const kills: string[] = [];
+    const spawn = () => {
+      const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill(signal?: string): boolean };
+      child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
+      child.kill = (signal = "SIGTERM") => { kills.push(signal); queueMicrotask(() => child.emit("close", null, signal)); return true; };
+      return child;
+    };
+    const error = await runProcess("ffmpeg", [], { spawn, timeoutMs: 5 }).catch((value: unknown) => value);
+    expect(kills).toEqual(["SIGKILL"]);
+    expect(error).toMatchObject({ code: "MEDIA_PROCESS_TIMEOUT", retryable: true });
+  });
+
+  it("kills a process when aborted", async () => {
+    const controller = new AbortController(); const kills: string[] = [];
+    const spawn = () => {
+      const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill(signal?: string): boolean };
+      child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
+      child.kill = (signal = "SIGTERM") => { kills.push(signal); queueMicrotask(() => child.emit("close", null, signal)); return true; };
+      return child;
+    };
+    const pending = runProcess("ffmpeg", [], { spawn, timeoutMs: 1_000, signal: controller.signal });
+    controller.abort();
+    const error = await pending.catch((value: unknown) => value);
+    expect(kills).toEqual(["SIGKILL"]);
+    expect(error).toMatchObject({ code: "MEDIA_PROCESS_ABORTED", retryable: false });
+  });
+
+  it("redacts a secret before bounding when truncation lands inside its value", async () => {
+    const spawn = () => {
+      const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill(): boolean };
+      child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => true;
+      queueMicrotask(() => { child.stderr.emit("data", "token=" + "A".repeat(2_000)); child.stderr.emit("data", "SUPERSECRET tail"); child.emit("close", 1, null); });
+      return child;
+    };
+    const error = await runProcess("ffmpeg", [], { spawn, stderrLimitBytes: 64, timeoutMs: 1_000 }).catch((value: unknown) => value);
+    expect(error.publicMessage).not.toContain("SUPERSECRET");
+    expect(error.publicMessage).toContain("token=[redacted]");
+  });
+
   it("passes metacharacter filenames as literal array arguments without a shell and emits PCM WAV", async () => {
     const { job } = tempJob();
     const input = path.join(job, "clip; $(touch owned) &.mp4");
     writeFileSync(input, "media");
     const calls: Array<{ command: string; args: readonly string[]; options: Record<string, unknown> }> = [];
 
-    const prepared = await new MediaProcessor({ spawn: fakeSpawn(calls), ffmpegBinary: "ffmpeg", ffprobeBinary: "ffprobe" }).prepare(input, job);
+    const prepared = await new MediaProcessor({ spawn: fakeSpawn(calls), ffmpegBinary: "ffmpeg", ffprobeBinary: "ffprobe", analyzeFrame: async (framePath, timestampMs, sceneScore) => candidate(timestampMs, { path: framePath, sceneScore }), annotateCandidate: async (value) => value }).prepare(input, job);
 
-    expect(calls).toHaveLength(4);
+    expect(calls).toHaveLength(3);
     expect(calls.every((call) => Array.isArray(call.args) && call.options.shell === false)).toBe(true);
     expect(calls[0]!.args).toContain(input);
     expect(calls[1]!.args).toEqual(expect.arrayContaining(["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"]));
-    expect(prepared.audioPath).toBe(path.join(job, "audio.wav"));
+    expect(calls.slice(1).every((call) => call.args.includes("-n") && !call.args.includes("-y"))).toBe(true);
+    expect(prepared.audioPath).toMatch(/\.media-ready-[^\\/]+[\\/]audio\.wav$/);
     expect(prepared.durationMs).toBe(12_500);
+  });
+
+  it("fails closed if the input identity changes after validation and never passes the replacement to FFmpeg", async () => {
+    const { root, job } = tempJob(); const input = path.join(job, "input.mp4"); const saved = path.join(job, "saved.mp4"); const outside = path.join(root, "outside.mp4");
+    writeFileSync(input, "inside"); writeFileSync(outside, "outside"); const calls: Array<{ command: string; args: readonly string[]; options: Record<string, unknown> }> = [];
+    const processor = new MediaProcessor({ spawn: fakeSpawn(calls), raceHook: async (phase) => { if (phase === "afterInputValidation") { renameSync(input, saved); symlinkSync(outside, input, "file"); } } });
+    await expect(processor.prepare(input, job)).rejects.toMatchObject({ code: "MEDIA_PATH_RACE" });
+    expect(calls).toHaveLength(0);
+    expect(readFileSync(outside, "utf8")).toBe("outside");
+  });
+
+  it("falls back to interval extraction when scene extraction fails", async () => {
+    const { job } = tempJob(); const input = path.join(job, "input.mp4"); writeFileSync(input, "media"); const calls: string[][] = [];
+    const spawn = (_command: string, args: readonly string[]) => {
+      calls.push([...args]); const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill(): boolean };
+      child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => true;
+      queueMicrotask(() => { if (args.includes("format=duration")) child.stdout.emit("data", "60\n"); child.emit("close", args.some((arg) => arg.includes("select=gt")) ? 1 : 0, null); }); return child;
+    };
+    await new MediaProcessor({ spawn, analyzeFrame: async (framePath, timestampMs, sceneScore) => candidate(timestampMs, { path: framePath, sceneScore }), annotateCandidate: async (value) => value }).prepare(input, job).catch(() => undefined);
+    expect(calls.some((args) => args.some((arg) => arg.startsWith("fps=1/")))).toBe(true);
   });
 
   it("rejects an input whose real path escapes the job directory", async () => {
@@ -70,12 +168,12 @@ describe("MediaProcessor", () => {
     await expect(new MediaProcessor({ spawn: fakeSpawn([]) }).prepare(link, job)).rejects.toThrow(/outside|escape/i);
   });
 
-  it("rejects a pre-existing symlink at a fixed output path", async () => {
+  it("publishes through a unique staging directory without touching a legacy output symlink", async () => {
     const { root, job } = tempJob();
     const input = path.join(job, "input.mp4"); const outside = path.join(root, "outside.wav");
     writeFileSync(input, "media"); writeFileSync(outside, "valuable");
     symlinkSync(outside, path.join(job, "audio.wav"), "file");
-    await expect(new MediaProcessor({ spawn: fakeSpawn([]) }).prepare(input, job)).rejects.toThrow(/output|symbolic|link/i);
+    await expect(new MediaProcessor({ spawn: fakeSpawn([]), analyzeFrame: async (framePath, timestampMs, sceneScore) => candidate(timestampMs, { path: framePath, sceneScore }), annotateCandidate: async (value) => value }).prepare(input, job)).resolves.toMatchObject({ durationMs: 12_500 });
     expect(readFileSync(outside, "utf8")).toBe("valuable");
   });
 
@@ -141,6 +239,13 @@ describe("selectEvidenceFrames", () => {
     const ordered = [...selected].sort((a, b) => a.timestampMs - b.timestampMs);
     expect(ordered.at(-1)!.timestampMs - ordered[0]!.timestampMs).toBeGreaterThanOrEqual(80_000);
   });
+
+  it("never fills across the hard temporal gap and marks fewer than five spread frames", () => {
+    const clustered = [0, 500, 1_000, 1_500, 2_000, 100_000].map((timestamp, index) => candidate(timestamp, { perceptualHash: (index * 257).toString(16).padStart(16, "0") }));
+    const selected = selectEvidenceFrames(clustered, [{ startMs: 0, endMs: 100_000, text: "timeline" }]);
+    expect(selected.length).toBeLessThan(5);
+    expect(selected.every((frame) => frame.reason.includes("insufficient temporal spread"))).toBe(true);
+  });
 });
 
 describe("OCR annotation", () => {
@@ -149,5 +254,25 @@ describe("OCR annotation", () => {
     const result = await annotate(candidate(1_000));
     expect(result).toMatchObject({ ocrText: "SYSTEM DESIGN" });
     expect(result.titleDensity).toBeGreaterThan(0);
+  });
+
+  it("parses bounded Tesseract TSV output", () => {
+    const tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n5\t1\t1\t1\t1\t1\t0\t0\t20\t10\t95\tTITLE\n";
+    expect(parseTesseractTsv(tsv, 100)).toEqual({ text: "TITLE", confidence: 95, words: [{ text: "TITLE", heightRatio: 0.1 }] });
+  });
+
+  it("default CLI OCR uses literal args, no shell, timeout and bounded stdout", async () => {
+    const calls: Array<{ command: string; args: readonly string[]; shell: unknown }> = [];
+    const spawn = (command: string, args: readonly string[], options: Record<string, unknown>) => {
+      calls.push({ command, args, shell: options.shell });
+      const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill(): boolean };
+      child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => true;
+      queueMicrotask(() => { child.stdout.emit("data", "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n5\t1\t1\t1\t1\t1\t0\t0\t20\t10\t90\tSAFE\n"); child.emit("close", 0, null); });
+      return child;
+    };
+    const result = await createTesseractCliOcrEngine({ spawn, timeoutMs: 100 }).recognize("frame;touch owned.png");
+    expect(calls[0]).toMatchObject({ command: "tesseract", shell: false });
+    expect(calls[0]!.args).toContain("frame;touch owned.png");
+    expect(result.text).toBe("SAFE");
   });
 });

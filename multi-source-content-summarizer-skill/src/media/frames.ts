@@ -90,17 +90,16 @@ export function selectEvidenceFrames(candidates: readonly FrameCandidate[], tran
     return { ...candidate, score, reason };
   }).sort((a, b) => b.score - a.score || a.timestampMs - b.timestampMs);
   const target = Math.min(12, Math.max(Math.min(5, scored.length), Math.ceil(scored.length / 2)));
-  const timestamps = scored.map((frame) => frame.timestampMs);
-  const span = Math.max(...timestamps) - Math.min(...timestamps);
-  const minimumGap = target > 1 ? span / (target * 1.75) : 0;
-  const selected: typeof scored = [];
+  const timelineEnd = Math.max(...scored.map((frame) => frame.timestampMs), ...transcript.map((segment) => segment.endMs), 1);
+  const bucketWidth = timelineEnd / target;
+  const buckets = new Map<number, (typeof scored)[number]>();
   for (const frame of scored) {
-    if (selected.length >= target) break;
-    if (selected.every((kept) => Math.abs(kept.timestampMs - frame.timestampMs) >= minimumGap)) selected.push(frame);
+    const bucket = Math.min(target - 1, Math.floor(frame.timestampMs / bucketWidth));
+    if (!buckets.has(bucket)) buckets.set(bucket, frame);
   }
-  for (const frame of scored) {
-    if (selected.length >= target) break;
-    if (!selected.includes(frame)) selected.push(frame);
+  const selected = [...buckets.values()];
+  if (selected.length < 5) {
+    for (const frame of selected) frame.reason.push("insufficient temporal spread");
   }
   return selected.sort((a, b) => a.timestampMs - b.timestampMs).map((frame) => ({ ...frame, ocrText: frame.ocrText }));
 }
