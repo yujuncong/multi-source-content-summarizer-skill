@@ -121,4 +121,24 @@ describe("CacheManager", () => {
     await expect(manager.cleanupJob("job-1", [])).rejects.toMatchObject({ code: "CACHE_PATH_RACE" });
     expect(readFileSync(path.join(outside, "audio.wav"), "utf8")).toBe("outside");
   });
+
+  it("rechecks root and job immediately after quarantine creation", async () => {
+    const { parent, root, job, artifact } = fixture(); const original = `${job}-original`; const outside = path.join(parent, "outside-job"); mkdirSync(outside); writeFileSync(path.join(outside, "audio.wav"), "outside");
+    const manager = new CacheManager({ cacheRoot: root, repository: repository({ listArtifacts: () => [{ path: artifact }] }), raceHook: async (phase) => {
+      if ((phase as string) === "afterQuarantineCreated") { renameSync(job, original); symlinkSync(outside, job, "junction"); }
+    } });
+    await expect(manager.cleanupJob("job-1", [])).rejects.toMatchObject({ code: "CACHE_PATH_RACE" });
+    expect(readFileSync(path.join(outside, "audio.wav"), "utf8")).toBe("outside");
+  });
+
+  it("never removes a quarantine path whose identity is replaced", async () => {
+    const { parent, root, artifact } = fixture(); const outside = path.join(parent, "outside-quarantine"); mkdirSync(outside); writeFileSync(path.join(outside, "valuable.txt"), "valuable");
+    let moved = "";
+    const manager = new CacheManager({ cacheRoot: root, repository: repository({ listArtifacts: () => [{ path: artifact }] }), raceHook: async (phase, quarantine) => {
+      if ((phase as string) === "afterQuarantineCreated") { moved = `${quarantine}-owned`; renameSync(quarantine, moved); symlinkSync(outside, quarantine, "junction"); }
+    } });
+    await expect(manager.cleanupJob("job-1", [])).rejects.toMatchObject({ code: "CACHE_PATH_RACE" });
+    expect(readFileSync(path.join(outside, "valuable.txt"), "utf8")).toBe("valuable");
+    expect(moved).not.toBe("");
+  });
 });

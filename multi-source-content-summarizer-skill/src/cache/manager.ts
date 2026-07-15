@@ -11,7 +11,7 @@ export interface CacheRepository {
   listArtifacts(jobId: string): readonly RegisteredArtifact[];
   setFailedCacheExpiry(jobId: string, expiresAt: string): void;
 }
-export type CacheRacePhase = "beforeQuarantine" | "afterArtifactValidation" | "afterQuarantine";
+export type CacheRacePhase = "beforeQuarantine" | "afterQuarantineCreated" | "afterArtifactValidation" | "afterQuarantine";
 export interface CacheManagerOptions { cacheRoot: string; repository: CacheRepository; now?: () => Date; raceHook?: (phase: CacheRacePhase, path: string) => void | Promise<void> }
 export interface CleanupResult { deleted: string[]; deferredUntil: string | null }
 interface Identity { dev: number; ino: number }
@@ -75,6 +75,11 @@ export class CacheManager {
     const retained = new Set(retainedPaths.map(pathKey));
     const deleted: string[] = [];
     try {
+      await this.options.raceHook?.("afterQuarantineCreated", quarantine);
+      await this.assertIdentity(lexicalRoot, rootIdentity, cacheRoot);
+      await this.assertIdentity(lexicalJob, jobIdentity, jobReal);
+      if (!isStrictlyNested(await realpath(quarantine), jobReal)) throw new AppError({ code: "CACHE_PATH_RACE", retryable: false, publicMessage: "Cache quarantine escaped the owned job directory" });
+      await this.assertIdentity(quarantine, quarantineIdentity, quarantine);
       for (const artifact of this.options.repository.listArtifacts(jobId)) {
         const artifactPath = path.resolve(artifact.path);
         if (!isNestedOrEqual(artifactPath, lexicalJob)) throw new AppError({ code: "CACHE_PATH_ESCAPE", retryable: false, publicMessage: "Registered artifact is outside the owned job directory" });
@@ -98,7 +103,7 @@ export class CacheManager {
         deleted.push(artifact.path);
       }
     } finally {
-      try { await rmdir(quarantine); } catch { /* fail closed; a non-empty quarantine is retained */ }
+      await this.removeEmptyOwnedDirectory(quarantine, quarantineIdentity);
     }
     return { deleted, deferredUntil: null };
   }
@@ -110,5 +115,12 @@ export class CacheManager {
     } catch (cause) {
       throw new AppError({ code: "CACHE_PATH_RACE", retryable: false, publicMessage: "Cache path identity changed during cleanup", cause });
     }
+  }
+  private async removeEmptyOwnedDirectory(directory: string, expected: Identity): Promise<void> {
+    try {
+      const stats = await lstat(directory); const resolved = await realpath(directory);
+      if (!stats.isDirectory() || stats.isSymbolicLink() || resolved !== directory || !sameIdentity(identity(stats), expected)) return;
+      await rmdir(directory);
+    } catch { /* retain non-empty, missing, or unverifiable quarantine paths */ }
   }
 }

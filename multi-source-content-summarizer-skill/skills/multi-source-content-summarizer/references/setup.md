@@ -46,7 +46,7 @@ The doctor creates one uniquely named canary only inside `<vault>/.mscs-health`,
 
 - Install `ffmpeg` and `ffprobe` from the [official FFmpeg download page](https://ffmpeg.org/download.html); command documentation is on the [FFmpeg documentation page](https://ffmpeg.org/documentation.html).
 - Install `yt-dlp` from its [official installation guide](https://github.com/yt-dlp/yt-dlp/wiki/Installation). Use it only for sources you are authorized to access and in accordance with the source service's terms; setup provides no access-control bypass instructions.
-- Install Tesseract and the exact OCR language data required by expected sources. The maintained language files are published in the official [tesseract-ocr/tessdata repository](https://github.com/tesseract-ocr/tessdata). Avoid installing unnecessary language packs.
+- OCR is optional by default and uses the system `tesseract` CLI, not the bundled JavaScript package. Install Tesseract and the exact OCR language data required by expected sources. The maintained language files are published in the official [tesseract-ocr/tessdata repository](https://github.com/tesseract-ocr/tessdata). If the CLI or requested language data is missing, media preparation continues without OCR text and returns an explicit warning; cancellation, timeout, and unexpected OCR defects still fail the operation. Avoid installing unnecessary language packs.
 
 Binary health checks execute each program directly with `--version` and shell execution disabled. A missing optional binary or unavailable connector appears as one capability failure or skip; other working capabilities remain available.
 
