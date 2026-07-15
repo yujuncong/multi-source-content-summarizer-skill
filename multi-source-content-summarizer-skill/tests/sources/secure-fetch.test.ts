@@ -1,0 +1,23 @@
+import { describe, expect, it, vi } from "vitest";
+import { PinnedHttpTransport, isPublicIp } from "../../src/sources/secure-fetch.js";
+
+describe("pinned public transport", () => {
+  it("fails closed for non-global and transition addresses", () => {
+    for (const address of ["0.0.0.0", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.169.254", "192.168.1.1", "224.0.0.1", "::", "::1", "fc00::1", "fe80::1", "ff02::1", "::ffff:127.0.0.1", "::127.0.0.1", "64:ff9b::7f00:1", "64:ff9b:1::7f00:1", "2002:7f00:1::", "2001:0000:4136:e378:8000:63bf:3fff:fdd2"]) expect(isPublicIp(address)).toBe(false);
+    expect(isPublicIp("93.184.216.34")).toBe(true);
+    expect(isPublicIp("2606:4700:4700::1111")).toBe(true);
+  });
+
+  it("pins the validated DNS result into the dial while preserving URL hostname", async () => {
+    const dial = vi.fn(async () => new Response("ok", { headers: { "content-type": "text/plain" } }));
+    const transport = new PinnedHttpTransport({ resolve: async () => [{ address: "93.184.216.34", family: 4 }], dial });
+    await transport.request(new URL("https://example.com/a"), { method: "GET", headers: {}, signal: new AbortController().signal, timeoutMs: 1000 });
+    expect(dial).toHaveBeenCalledWith(expect.objectContaining({ url: expect.objectContaining({ hostname: "example.com" }), address: "93.184.216.34", family: 4 }));
+  });
+
+  it("never dials when any DNS answer is not globally routable", async () => {
+    const dial = vi.fn(); const transport = new PinnedHttpTransport({ resolve: async () => [{ address: "93.184.216.34", family: 4 }, { address: "127.0.0.1", family: 4 }], dial });
+    await expect(transport.request(new URL("https://example.com/a"), { method: "GET", headers: {}, signal: new AbortController().signal, timeoutMs: 1000 })).rejects.toMatchObject({ code: "SECURE_TRANSPORT_BLOCKED" });
+    expect(dial).not.toHaveBeenCalled();
+  });
+});
