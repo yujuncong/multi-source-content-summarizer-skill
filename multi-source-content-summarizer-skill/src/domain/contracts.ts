@@ -66,6 +66,18 @@ export interface SummaryResult {
   cards: KnowledgeCard[];
 }
 
+export interface PublishContext {
+  versionHash: string;
+  transcriptReference?: string;
+}
+
+export interface PublishReceipt {
+  sourceNote: string;
+  cards: string[];
+  retainedAttachments: string[];
+  verified: boolean;
+}
+
 export interface AdapterInput {
   source: string;
   signal: AbortSignal;
@@ -111,7 +123,7 @@ export interface OutputAdapter {
     source: SourceDescriptor;
     summary: SummaryResult;
     signal: AbortSignal;
-  }): Promise<{ location: string }>;
+  }, context: PublishContext): Promise<PublishReceipt>;
 }
 
 export interface NotificationAdapter {
