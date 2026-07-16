@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 const root = path.resolve("skills/multi-source-content-summarizer");
-const text = await readFile(path.join(root, "SKILL.md"), "utf8");
+const text = (await readFile(path.join(root, "SKILL.md"), "utf8")).replace(/\r\n?/g, "\n");
 const match = /^---\n([\s\S]*?)\n---\n/.exec(text);
 if (!match) throw new Error("SKILL.md must start with YAML frontmatter");
 const lines = match[1].split("\n").filter(Boolean); const keys = lines.map((line) => line.split(":", 1)[0]);

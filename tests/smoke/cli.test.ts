@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { runCli } from "../../src/cli-runtime.js";
 import { ScriptedPromptIo } from "../../src/cli/prompts.js";
@@ -143,9 +144,9 @@ describe("CLI entrypoints", () => {
       }
       expect(readdirSync(directory).filter((name) => name.startsWith(".env.bak-"))).toHaveLength(3);
 
-      const repoRoot = path.resolve(new URL("../../..", import.meta.url).pathname.replace(/^\/(?:([A-Za-z]:))/, "$1").replace(/%20/g, " "));
-      const ignored = spawnSync("git", ["check-ignore", "multi-source-content-summarizer-skill/.env.bak-review"], {
-        cwd: repoRoot,
+      const packageRoot = fileURLToPath(new URL("../..", import.meta.url));
+      const ignored = spawnSync("git", ["check-ignore", ".env.bak-review"], {
+        cwd: packageRoot,
         encoding: "utf8",
       });
       expect(ignored.status, ignored.stderr).toBe(0);

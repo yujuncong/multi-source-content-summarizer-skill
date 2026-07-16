@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { FeishuBotDelivery, LarkCliDelivery, RepositoryDigestStepStore } from "../../src/notifications/feishu.js";
 import { openDatabase } from "../../src/db/database.js";
 import { JobRepository } from "../../src/jobs/repository.js";
@@ -41,10 +43,11 @@ describe("Feishu bot delivery", () => {
   it("uses literal shell-free lark-cli user-mode arguments with timeout and idempotency key", async () => {
     const run = vi.fn(async () => ({ code: 0, stdout: JSON.stringify({ ok: true, data: { message_id: "m-user" } }), stderr: "" })); const saved = new Map<string, string>();
     const delivery = new LarkCliDelivery({ target: { type: "chat_id", id: "chat;not-shell" }, runner: { run }, steps: { get: (key) => saved.get(key), put: (key, value) => saved.set(key, value) }, timeoutMs: 2_000 });
-    await expect(delivery.deliver({ digestKey: "feishu:chat:2026-07-15", markdown: "body", attachmentPath: "C:\\private\\digest.md", attachment: new Uint8Array([1]), signal: new AbortController().signal })).resolves.toMatchObject({ messageId: "m-user" });
-    await delivery.deliver({ digestKey: "feishu:chat:2026-07-15", markdown: "body", attachmentPath: "C:\\private\\digest.md", attachment: new Uint8Array([1]), signal: new AbortController().signal });
-    expect(run).toHaveBeenCalledTimes(2); const [command, args, options] = run.mock.calls[0]!; expect(command).toBe("lark-cli"); expect(args.slice(0, 2)).toEqual(["im", "+messages-send"]); expect(args).toContain("--as"); expect(args).toContain("user"); expect(args).toContain("--chat-id"); expect(args).toContain("chat;not-shell"); expect(args).toContain("--markdown"); expect(options).toMatchObject({ timeoutMs: 2_000, cwd: "C:\\private" });
-    expect(run.mock.calls[1]![1]).toContain("digest.md"); expect(run.mock.calls[1]![1]).not.toContain("C:\\private\\digest.md");
+    const attachmentPath = path.join(tmpdir(), "private", "digest.md");
+    await expect(delivery.deliver({ digestKey: "feishu:chat:2026-07-15", markdown: "body", attachmentPath, attachment: new Uint8Array([1]), signal: new AbortController().signal })).resolves.toMatchObject({ messageId: "m-user" });
+    await delivery.deliver({ digestKey: "feishu:chat:2026-07-15", markdown: "body", attachmentPath, attachment: new Uint8Array([1]), signal: new AbortController().signal });
+    expect(run).toHaveBeenCalledTimes(2); const [command, args, options] = run.mock.calls[0]!; expect(command).toBe("lark-cli"); expect(args.slice(0, 2)).toEqual(["im", "+messages-send"]); expect(args).toContain("--as"); expect(args).toContain("user"); expect(args).toContain("--chat-id"); expect(args).toContain("chat;not-shell"); expect(args).toContain("--markdown"); expect(options).toMatchObject({ timeoutMs: 2_000, cwd: path.dirname(attachmentPath) });
+    expect(run.mock.calls[1]![1]).toContain(path.basename(attachmentPath)); expect(run.mock.calls[1]![1]).not.toContain(attachmentPath);
     const keys = run.mock.calls.map(([, argv]) => argv[argv.indexOf("--idempotency-key") + 1] as string); expect(keys[0]).not.toBe(keys[1]); expect(keys.every((key) => key.length <= 50)).toBe(true);
   });
 

@@ -153,9 +153,9 @@ describe("Obsidian output", () => {
   });
 
   it("rejects a byte-identical vault replacement before verification", async () => {
-    const value = fixture(); const moved = path.join(value.root, "original-vault");
+    const value = fixture(); const moved = path.join(value.root, "original-vault"); const replacement = path.join(value.root, "replacement-vault"); cpSync(value.vault, replacement, { recursive: true });
     const adapter = createObsidianOutputAdapter({ vaultPath: value.vault, raceHook: async (phase) => {
-      if (phase === "beforeVerification") { renameSync(value.vault, moved); cpSync(moved, value.vault, { recursive: true }); }
+      if (phase === "beforeVerification") { renameSync(value.vault, moved); renameSync(replacement, value.vault); }
     } });
     await expect(adapter.publish({ source: value.source, summary: value.summary, signal: new AbortController().signal }, { versionHash: "v1" })).rejects.toMatchObject({ code: "OBSIDIAN_PATH_RACE" });
   });
