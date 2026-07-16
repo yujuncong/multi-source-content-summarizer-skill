@@ -5,6 +5,7 @@ function migrateUnsafe(database: Database.Database): void {
     CREATE TABLE IF NOT EXISTS jobs (
       id TEXT PRIMARY KEY,
       source_key TEXT NOT NULL,
+      source_locator TEXT NOT NULL DEFAULT '',
       source_json TEXT NOT NULL,
       request_json TEXT NOT NULL DEFAULT '{"summaryInstructions":"Summarize the source","obsidian":{"project":"Inbox","tags":[]},"screenshots":{"policy":"key","maxCount":8}}',
       source_version TEXT NOT NULL DEFAULT 'legacy',
@@ -123,6 +124,7 @@ function migrateUnsafe(database: Database.Database): void {
     cleanup_attempts: "INTEGER NOT NULL DEFAULT 0",
     cleanup_next_attempt_at: "TEXT",
     cleanup_error_json: "TEXT",
+    source_locator: "TEXT NOT NULL DEFAULT ''",
   };
   for (const [name, definition] of Object.entries(additions)) {
     if (!columns.has(name)) database.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${definition}`);

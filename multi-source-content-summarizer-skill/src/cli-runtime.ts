@@ -129,7 +129,14 @@ export async function writeSetupFiles(result: SetupResult, cwd: string): Promise
   const preserved = parsedExisting !== null && typeof parsedExisting === "object" && !Array.isArray(parsedExisting)
     ? parsedExisting as Record<string, unknown>
     : {};
-  const configText = stringifyYaml({ ...preserved, models: result.models, connectors: result.connectors });
+  const configuredVault = result.connectors.obsidian.vaultPath ?? path.join(cwd, ".mscs-disabled-vault");
+  const configText = stringifyYaml({
+    ...preserved,
+    cacheRoot: preserved.cacheRoot ?? path.join(cwd, ".mscs-cache"),
+    obsidian: preserved.obsidian ?? { vaultPath: configuredVault },
+    models: result.models,
+    connectors: result.connectors,
+  });
   const envText = mergeEnvironment(await readOptional(envPath), result.secrets);
   await atomicWriteWithBackup(configPath, configText);
   await atomicWriteWithBackup(envPath, envText, 0o600);
@@ -202,8 +209,13 @@ function createDefaultSetupProbes(
 }
 
 async function loadDoctorConfig(cwd: string, environment: Readonly<Record<string, string | undefined>>): Promise<DoctorConfig> {
-  const yaml = await readFile(path.join(cwd, "mscs.config.yaml"), "utf8");
-  const parsed = parseYaml(yaml) as DoctorConfig;
+  let parsed: DoctorConfig;
+  try {
+    const yaml = await readFile(path.join(cwd, "mscs.config.yaml"), "utf8"); parsed = parseYaml(yaml) as DoctorConfig;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    parsed = { models: { transcription: { model: "unconfigured" }, vision: { model: "unconfigured" }, summary: { model: "unconfigured" } }, connectors: { baidu: { enabled: false }, x: { enabled: false }, bilibili: { enabled: false }, obsidian: { enabled: false }, feishu: { enabled: false } } };
+  }
   let fileEnvironment: Record<string, string> = {};
   try {
     fileEnvironment = parseEnv(await readFile(path.join(cwd, ".env"), "utf8"));
