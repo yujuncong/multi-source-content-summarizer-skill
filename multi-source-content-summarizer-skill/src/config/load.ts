@@ -75,6 +75,7 @@ export function parseConfig(input: unknown, environment: Environment = process.e
     ...(Object.keys(mergedAi).length > 0 ? { ai: mergedAi } : {}),
   };
   const parsed = appConfigSchema.parse(mergedInput);
+  if (parsed.connectors?.feishu?.enabled && parsed.connectors.feishu.authMode === "app-bot" && !environment.FEISHU_APP_SECRET) throw new Error("FEISHU_APP_SECRET is required for enabled app-bot delivery");
   const config = {
     ...parsed,
     cacheRoot: path.resolve(parsed.cacheRoot),

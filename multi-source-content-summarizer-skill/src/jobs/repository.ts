@@ -57,7 +57,7 @@ export interface DigestRecord {
   digestKey: string;
   target: string;
   digestDate: string;
-  status: "pending" | "sending" | "failed" | "sent";
+  status: "pending" | "sending" | "failed" | "dead" | "cleanup" | "cleanup_dead" | "sent";
   attempts: number;
   leaseToken: string | null;
   leaseUntil: string | null;
@@ -65,6 +65,9 @@ export interface DigestRecord {
   steps: Record<string, string>;
   receipt: Record<string, unknown> | null;
   attachmentPath: string | null;
+  cleanupAttempts: number;
+  cleanupNextAttemptAt: string | null;
+  cleanupError: unknown;
   sentAt: string | null;
 }
 
@@ -81,6 +84,9 @@ interface DigestRow {
   steps_json: string;
   receipt_json: string | null;
   attachment_path: string | null;
+  cleanup_attempts: number;
+  cleanup_next_attempt_at: string | null;
+  cleanup_error_json: string | null;
   sent_at: string | null;
 }
 
@@ -139,7 +145,7 @@ function toJob(row: JobRow): JobRecord {
 }
 
 function toDigest(row: DigestRow): DigestRecord {
-  return { id: row.id, digestKey: row.digest_key, target: row.target, digestDate: row.digest_date, status: row.status, attempts: row.attempts, leaseToken: row.lease_token, leaseUntil: row.lease_until, nextAttemptAt: row.next_attempt_at, steps: JSON.parse(row.steps_json) as Record<string, string>, receipt: row.receipt_json ? JSON.parse(row.receipt_json) as Record<string, unknown> : null, attachmentPath: row.attachment_path, sentAt: row.sent_at };
+  return { id: row.id, digestKey: row.digest_key, target: row.target, digestDate: row.digest_date, status: row.status, attempts: row.attempts, leaseToken: row.lease_token, leaseUntil: row.lease_until, nextAttemptAt: row.next_attempt_at, steps: JSON.parse(row.steps_json) as Record<string, string>, receipt: row.receipt_json ? JSON.parse(row.receipt_json) as Record<string, unknown> : null, attachmentPath: row.attachment_path, cleanupAttempts: row.cleanup_attempts, cleanupNextAttemptAt: row.cleanup_next_attempt_at, cleanupError: row.cleanup_error_json ? JSON.parse(row.cleanup_error_json) : null, sentAt: row.sent_at };
 }
 
 function serializeError(error: AppError): string {
@@ -464,23 +470,23 @@ export class JobRepository {
 
   listDigestJobs(start: string, end: string): Array<JobRecord & { artifacts: ArtifactRecord[] }> {
     const rows = this.database.prepare(`SELECT * FROM jobs WHERE
-      (state = 'completed' AND publishing_verified = 1 AND COALESCE(completed_at, updated_at) >= ? AND COALESCE(completed_at, updated_at) < ?)
+      (state = 'completed' AND publishing_verified = 1 AND completed_at >= ? AND completed_at < ?)
       OR (state = 'failed' AND failed_at >= ? AND failed_at < ?)
       ORDER BY COALESCE(failed_at, updated_at), rowid`).all(start, end, start, end) as JobRow[];
     return rows.map((row) => { const job = toJob(row); return { ...job, artifacts: this.listArtifacts(job.id) }; });
   }
 
   claimDigest(input: { digestKey: string; target: string; date: string; now: Date; leaseMs?: number }): { record: DigestRecord; claimed: boolean; token?: string } {
-    assertDigestDate(input.date); const token = randomUUID(); const now = input.now.toISOString(); const lease = new Date(input.now.getTime() + (input.leaseMs ?? 60_000)).toISOString();
+    assertDigestDate(input.date); const token = randomUUID(); const now = input.now.toISOString(); const lease = new Date(input.now.getTime() + (input.leaseMs ?? 10 * 60_000)).toISOString();
     this.database.exec("BEGIN IMMEDIATE");
     try {
       this.database.prepare(`INSERT OR IGNORE INTO digests (id, digest_key, target, digest_date, status, created_at, updated_at)
         VALUES (?, ?, ?, ?, 'pending', ?, ?)`).run(randomUUID(), input.digestKey, input.target, input.date, now, now);
       const row = this.database.prepare("SELECT * FROM digests WHERE digest_key = ?").get(input.digestKey) as DigestRow;
       if (row.target !== input.target || row.digest_date !== input.date) throw new Error("Digest identity conflict");
-      const eligible = row.status !== "sent" && (row.status !== "sending" || !row.lease_until || row.lease_until <= now) && (!row.next_attempt_at || row.next_attempt_at <= now);
+      const eligible = (row.status === "pending" || (row.status === "failed" && (!row.next_attempt_at || row.next_attempt_at <= now)) || (row.status === "sending" && (!row.lease_until || row.lease_until <= now)));
       let claimed = false;
-      if (eligible) claimed = this.database.prepare("UPDATE digests SET status = 'sending', lease_token = ?, lease_until = ?, updated_at = ? WHERE digest_key = ? AND status != 'sent'").run(token, lease, now, input.digestKey).changes === 1;
+      if (eligible) claimed = this.database.prepare("UPDATE digests SET status = 'sending', lease_token = ?, lease_until = ?, updated_at = ? WHERE digest_key = ? AND status IN ('pending','failed','sending')").run(token, lease, now, input.digestKey).changes === 1;
       const current = this.database.prepare("SELECT * FROM digests WHERE digest_key = ?").get(input.digestKey) as DigestRow; this.database.exec("COMMIT");
       return { record: toDigest(current), claimed, ...(claimed ? { token } : {}) };
     } catch (error) { if (this.database.inTransaction) this.database.exec("ROLLBACK"); throw error; }
@@ -488,12 +494,17 @@ export class JobRepository {
 
   getDigest(digestKey: string): DigestRecord | undefined { const row = this.database.prepare("SELECT * FROM digests WHERE digest_key = ?").get(digestKey) as DigestRow | undefined; return row ? toDigest(row) : undefined; }
 
-  setDigestAttachment(digestKey: string, token: string, attachmentPath: string): void { this.ownedDigestUpdate(digestKey, token, "UPDATE digests SET attachment_path = ?, updated_at = ? WHERE digest_key = ? AND lease_token = ? AND status = 'sending'", attachmentPath, new Date().toISOString(), digestKey, token); }
-  putDigestStep(digestKey: string, token: string, name: string, value: string): void { const row = this.requireOwnedDigest(digestKey, token); const steps = { ...JSON.parse(row.steps_json) as Record<string, string>, [name]: value }; this.ownedDigestUpdate(digestKey, token, "UPDATE digests SET steps_json = ?, updated_at = ? WHERE digest_key = ? AND lease_token = ? AND status = 'sending'", JSON.stringify(steps), new Date().toISOString(), digestKey, token); }
-  completeDigest(digestKey: string, token: string, receipt: Record<string, unknown>, now: Date): DigestRecord { this.ownedDigestUpdate(digestKey, token, "UPDATE digests SET status = 'sent', receipt_json = ?, sent_at = ?, updated_at = ?, lease_token = NULL, lease_until = NULL, next_attempt_at = NULL, error_json = NULL WHERE digest_key = ? AND lease_token = ? AND status = 'sending'", JSON.stringify(receipt), now.toISOString(), now.toISOString(), digestKey, token); return this.getDigest(digestKey)!; }
-  failDigest(digestKey: string, token: string, error: AppError, now: Date): void { const row = this.requireOwnedDigest(digestKey, token); const attempts = row.attempts + 1; const requested = error.retryAfterMs ?? 0; const delay = Math.min(3_600_000, Math.max(requested, 1_000 * 2 ** Math.min(attempts - 1, 10))); const next = error.retryable ? new Date(now.getTime() + delay).toISOString() : null; const safe = JSON.stringify({ code: error.code, retryable: error.retryable, publicMessage: error.publicMessage }); this.ownedDigestUpdate(digestKey, token, "UPDATE digests SET status = 'failed', attempts = ?, next_attempt_at = ?, error_json = ?, updated_at = ?, lease_token = NULL, lease_until = NULL WHERE digest_key = ? AND lease_token = ? AND status = 'sending'", attempts, next, safe, now.toISOString(), digestKey, token); }
+  renewDigest(digestKey: string, token: string, now: Date, leaseMs = 10 * 60_000): void { const current = now.toISOString(); const until = new Date(now.getTime() + leaseMs).toISOString(); this.ownedDigestUpdate(digestKey, token, "UPDATE digests SET lease_until = ?, updated_at = ? WHERE digest_key = ? AND lease_token = ? AND lease_until > ? AND status IN ('sending','cleanup')", until, current, digestKey, token, current); }
+  setDigestAttachment(digestKey: string, token: string, attachmentPath: string, now = new Date()): void { const current = now.toISOString(); this.ownedDigestUpdate(digestKey, token, "UPDATE digests SET attachment_path = ?, updated_at = ? WHERE digest_key = ? AND lease_token = ? AND lease_until > ? AND status = 'sending'", attachmentPath, current, digestKey, token, current); }
+  putDigestStep(digestKey: string, token: string, name: string, value: string, now = new Date()): void { const row = this.requireOwnedDigest(digestKey, token, now, "sending"); const steps = { ...JSON.parse(row.steps_json) as Record<string, string>, [name]: value }; const current = now.toISOString(); this.ownedDigestUpdate(digestKey, token, "UPDATE digests SET steps_json = ?, updated_at = ? WHERE digest_key = ? AND lease_token = ? AND lease_until > ? AND status = 'sending'", JSON.stringify(steps), current, digestKey, token, current); }
+  beginDigestCleanup(digestKey: string, token: string, receipt: Record<string, unknown>, now: Date): DigestRecord { const current = now.toISOString(); this.ownedDigestUpdate(digestKey, token, "UPDATE digests SET status = 'cleanup', receipt_json = ?, sent_at = ?, updated_at = ?, next_attempt_at = NULL, error_json = NULL WHERE digest_key = ? AND lease_token = ? AND lease_until > ? AND status = 'sending'", JSON.stringify(receipt), current, current, digestKey, token, current); return this.getDigest(digestKey)!; }
+  claimDigestCleanup(digestKey: string, now: Date, leaseMs = 10 * 60_000): { record: DigestRecord; token?: string } { const token = randomUUID(); const current = now.toISOString(); const until = new Date(now.getTime() + leaseMs).toISOString(); const changed = this.database.prepare("UPDATE digests SET lease_token = ?, lease_until = ?, updated_at = ? WHERE digest_key = ? AND status = 'cleanup' AND (lease_until IS NULL OR lease_until <= ?) AND (cleanup_next_attempt_at IS NULL OR cleanup_next_attempt_at <= ?)").run(token, until, current, digestKey, current, current).changes; return { record: this.getDigest(digestKey)!, ...(changed === 1 ? { token } : {}) }; }
+  finishDigestCleanup(digestKey: string, token: string, now: Date): DigestRecord { const current = now.toISOString(); this.ownedDigestUpdate(digestKey, token, "UPDATE digests SET status = 'sent', attachment_path = NULL, cleanup_next_attempt_at = NULL, cleanup_error_json = NULL, updated_at = ?, lease_token = NULL, lease_until = NULL WHERE digest_key = ? AND lease_token = ? AND lease_until > ? AND status = 'cleanup'", current, digestKey, token, current); return this.getDigest(digestKey)!; }
+  failDigestCleanup(digestKey: string, token: string, now: Date, maxAttempts = 5): DigestRecord { const row = this.requireOwnedDigest(digestKey, token, now, "cleanup"); const attempts = row.cleanup_attempts + 1; const dead = attempts >= maxAttempts; const next = dead ? null : new Date(now.getTime() + Math.min(3_600_000, 1_000 * 2 ** Math.min(attempts - 1, 10))).toISOString(); const current = now.toISOString(); const safe = JSON.stringify({ code: "DIGEST_ATTACHMENT_CLEANUP_FAILED", retryable: !dead, publicMessage: "Digest attachment cleanup failed" }); this.ownedDigestUpdate(digestKey, token, "UPDATE digests SET status = ?, cleanup_attempts = ?, cleanup_next_attempt_at = ?, cleanup_error_json = ?, updated_at = ?, lease_token = NULL, lease_until = NULL WHERE digest_key = ? AND lease_token = ? AND lease_until > ? AND status = 'cleanup'", dead ? "cleanup_dead" : "cleanup", attempts, next, safe, current, digestKey, token, current); return this.getDigest(digestKey)!; }
+  failDigest(digestKey: string, token: string, error: AppError, now: Date, maxAttempts = 5): void { const row = this.requireOwnedDigest(digestKey, token, now, "sending"); const attempts = row.attempts + 1; const dead = !error.retryable || attempts >= maxAttempts; const requested = Math.min(24 * 60 * 60_000, Math.max(0, error.retryAfterMs ?? 0)); const delay = Math.max(requested, 1_000 * 2 ** Math.min(attempts - 1, 10)); const next = dead ? null : new Date(now.getTime() + delay).toISOString(); const safe = JSON.stringify({ code: error.code, retryable: error.retryable, publicMessage: error.publicMessage }); const current = now.toISOString(); this.ownedDigestUpdate(digestKey, token, "UPDATE digests SET status = ?, attempts = ?, next_attempt_at = ?, error_json = ?, updated_at = ?, lease_token = NULL, lease_until = NULL WHERE digest_key = ? AND lease_token = ? AND lease_until > ? AND status = 'sending'", dead ? "dead" : "failed", attempts, next, safe, current, digestKey, token, current); }
+  resetDeadDigest(digestKey: string, now: Date): DigestRecord { const current = now.toISOString(); const changed = this.database.prepare("UPDATE digests SET status = 'failed', next_attempt_at = ?, updated_at = ? WHERE digest_key = ? AND status = 'dead'").run(current, current, digestKey).changes; if (changed !== 1) throw new AppError({ code: "DIGEST_NOT_TERMINAL", retryable: false, publicMessage: "Digest is not terminal" }); return this.getDigest(digestKey)!; }
 
-  private requireOwnedDigest(digestKey: string, token: string): DigestRow { const row = this.database.prepare("SELECT * FROM digests WHERE digest_key = ? AND lease_token = ? AND status = 'sending'").get(digestKey, token) as DigestRow | undefined; if (!row) throw new AppError({ code: "DIGEST_LEASE_LOST", retryable: true, publicMessage: "Digest ownership was lost" }); return row; }
+  private requireOwnedDigest(digestKey: string, token: string, now: Date, status: "sending" | "cleanup"): DigestRow { const row = this.database.prepare("SELECT * FROM digests WHERE digest_key = ? AND lease_token = ? AND lease_until > ? AND status = ?").get(digestKey, token, now.toISOString(), status) as DigestRow | undefined; if (!row) throw new AppError({ code: "DIGEST_LEASE_LOST", retryable: true, publicMessage: "Digest ownership was lost" }); return row; }
   private ownedDigestUpdate(digestKey: string, token: string, sql: string, ...args: unknown[]): void { if (this.database.prepare(sql).run(...args).changes !== 1) throw new AppError({ code: "DIGEST_LEASE_LOST", retryable: true, publicMessage: "Digest ownership was lost" }); }
 
   private transitionWithError(id: string, to: JobState, errorJson: string | null, claimToken?: string): JobRecord {

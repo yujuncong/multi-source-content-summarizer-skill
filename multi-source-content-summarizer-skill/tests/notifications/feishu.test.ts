@@ -32,14 +32,22 @@ describe("Feishu bot delivery", () => {
   });
 
   it("uses literal shell-free lark-cli user-mode arguments with timeout and idempotency key", async () => {
-    const run = vi.fn(async () => ({ code: 0, stdout: JSON.stringify({ message_id: "m-user" }), stderr: "" }));
-    const delivery = new LarkCliDelivery({ target: { type: "chat_id", id: "chat;not-shell" }, runner: { run }, timeoutMs: 2_000 });
+    const run = vi.fn(async () => ({ code: 0, stdout: JSON.stringify({ ok: true, data: { message_id: "m-user" } }), stderr: "" })); const saved = new Map<string, string>();
+    const delivery = new LarkCliDelivery({ target: { type: "chat_id", id: "chat;not-shell" }, runner: { run }, steps: { get: (key) => saved.get(key), put: (key, value) => saved.set(key, value) }, timeoutMs: 2_000 });
     await expect(delivery.deliver({ digestKey: "feishu:chat:2026-07-15", markdown: "body", attachmentPath: "C:\\private\\digest.md", attachment: new Uint8Array([1]), signal: new AbortController().signal })).resolves.toMatchObject({ messageId: "m-user" });
-    expect(run).toHaveBeenCalledTimes(2); const [command, args, options] = run.mock.calls[0]!; expect(command).toBe("lark-cli"); expect(args).toContain("--as"); expect(args).toContain("user"); expect(args).toContain("feishu:chat:2026-07-15:text"); expect(args).toContain("chat;not-shell"); expect(options).toMatchObject({ timeoutMs: 2_000 });
+    await delivery.deliver({ digestKey: "feishu:chat:2026-07-15", markdown: "body", attachmentPath: "C:\\private\\digest.md", attachment: new Uint8Array([1]), signal: new AbortController().signal });
+    expect(run).toHaveBeenCalledTimes(2); const [command, args, options] = run.mock.calls[0]!; expect(command).toBe("lark-cli"); expect(args.slice(0, 2)).toEqual(["im", "+messages-send"]); expect(args).toContain("--as"); expect(args).toContain("user"); expect(args).toContain("--chat-id"); expect(args).toContain("chat;not-shell"); expect(args).toContain("--markdown"); expect(options).toMatchObject({ timeoutMs: 2_000, cwd: "C:\\private" });
+    expect(run.mock.calls[1]![1]).toContain("digest.md"); expect(run.mock.calls[1]![1]).not.toContain("C:\\private\\digest.md");
   });
 
   it("stores delivery step receipts durably in the claimed digest row", () => {
     const database = openDatabase(":memory:"); const repository = new JobRepository(database); const claim = repository.claimDigest({ digestKey: "feishu:chat:2026-07-15", target: "chat", date: "2026-07-15", now: new Date("2026-07-16T02:00:00Z") });
-    const store = new RepositoryDigestStepStore(repository, "feishu:chat:2026-07-15", claim.token!); store.put("upload", "file-1"); expect(store.get("upload")).toBe("file-1"); database.close();
+    const store = new RepositoryDigestStepStore(repository, "feishu:chat:2026-07-15", claim.token!, () => new Date("2026-07-16T02:00:01Z")); store.put("upload", "file-1"); expect(store.get("upload")).toBe("file-1"); database.close();
+  });
+
+  it("renews the lease around remote steps and rejects a stale sender after takeover", () => {
+    const database = openDatabase(":memory:"); const repository = new JobRepository(database); let now = new Date("2026-07-16T02:00:00Z"); const first = repository.claimDigest({ digestKey: "feishu:chat:2026-07-15", target: "chat", date: "2026-07-15", now }); const store = new RepositoryDigestStepStore(repository, first.record.digestKey, first.token!, () => now);
+    now = new Date("2026-07-16T02:09:00Z"); store.get("text"); expect(repository.claimDigest({ digestKey: first.record.digestKey, target: "chat", date: "2026-07-15", now: new Date("2026-07-16T02:11:00Z") }).claimed).toBe(false);
+    now = new Date("2026-07-16T02:20:00Z"); expect(repository.claimDigest({ digestKey: first.record.digestKey, target: "chat", date: "2026-07-15", now }).claimed).toBe(true); expect(() => store.put("text", "late-message")).toThrow(/ownership/i); database.close();
   });
 });

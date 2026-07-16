@@ -12,12 +12,13 @@ const datePattern = /^\d{4}-\d{2}-\d{2}$/;
 
 export async function runDigestMain(args: readonly string[], dependencies: Dependencies = {}): Promise<number> {
   const output = dependencies.output ?? ((line: string) => process.stdout.write(`${line}\n`)); const error = dependencies.error ?? ((line: string) => process.stderr.write(`${line}\n`));
-  if (!(["preview", "send", "schedule"].includes(args[0] ?? "")) || ((args[0] === "preview" || args[0] === "send") && (args.length !== 2 || !datePattern.test(args[1]!))) || (args[0] === "schedule" && args.length !== 1)) { error("Usage: mscs-digest preview YYYY-MM-DD | send YYYY-MM-DD | schedule"); return 1; }
+  const manual = args[0] === "preview" || args[0] === "send"; const retryTerminal = args[0] === "send" && args[2] === "--retry-terminal";
+  if (!(["preview", "send", "schedule"].includes(args[0] ?? "")) || (manual && (!datePattern.test(args[1] ?? "") || (args[0] === "preview" ? args.length !== 2 : args.length !== (retryTerminal ? 3 : 2)))) || (args[0] === "schedule" && args.length !== 1)) { error("Usage: mscs-digest preview YYYY-MM-DD | send YYYY-MM-DD [--retry-terminal] | schedule"); return 1; }
   try {
     const runtime = dependencies.load ? await dependencies.load() : await loadRuntime(); const controller = new AbortController(); const stop = () => controller.abort(); process.once("SIGINT", stop); process.once("SIGTERM", stop);
     try {
       if (args[0] === "preview") { const result = await runtime.digest.preview(args[1]!, controller.signal); output(JSON.stringify({ digestId: result.digestId, date: result.date, itemCount: result.itemCount })); return 0; }
-      if (args[0] === "send") { const result = await runtime.digest.send(args[1]!, controller.signal); output(JSON.stringify(result)); return 0; }
+      if (args[0] === "send") { const result = retryTerminal ? await runtime.digest.send(args[1]!, controller.signal, { retryTerminal: true }) : await runtime.digest.send(args[1]!, controller.signal); output(JSON.stringify(result)); return 0; }
       const scheduler = new DigestScheduler({ send: (date, signal) => runtime.digest.send(date, signal) }); scheduler.start(); await new Promise<void>((resolve) => controller.signal.addEventListener("abort", () => resolve(), { once: true })); scheduler.stop(); return 0;
     } finally { process.removeListener("SIGINT", stop); process.removeListener("SIGTERM", stop); }
   } catch { error("Digest command failed. Check runtime and Feishu configuration."); return 1; }

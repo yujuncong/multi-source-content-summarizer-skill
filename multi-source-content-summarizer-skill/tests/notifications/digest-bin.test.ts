@@ -7,5 +7,6 @@ describe("digest process command", () => {
     expect(await runDigestMain(["preview", "2026-07-15"], { load: async () => ({ digest: { preview, send } }), output: (line) => output.push(line), error: () => undefined })).toBe(0);
     expect(output.join("\n")).not.toContain("secret body"); expect(preview).toHaveBeenCalledWith("2026-07-15", expect.any(AbortSignal));
     expect(await runDigestMain(["send", "2026-07-15"], { load: async () => ({ digest: { preview, send } }), output: () => undefined, error: () => undefined })).toBe(0); expect(send).toHaveBeenCalledTimes(1);
+    expect(await runDigestMain(["send", "2026-07-15", "--retry-terminal"], { load: async () => ({ digest: { preview, send } }), output: () => undefined, error: () => undefined })).toBe(0); expect(send).toHaveBeenLastCalledWith("2026-07-15", expect.any(AbortSignal), { retryTerminal: true });
   });
 });
