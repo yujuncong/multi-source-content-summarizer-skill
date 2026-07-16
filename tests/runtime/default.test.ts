@@ -106,4 +106,19 @@ describe("turnkey runtime", () => {
     const request = { summaryInstructions: "x", obsidian: { project: "Inbox", tags: [] }, screenshots: { policy: "none" as const, maxCount: 0 } }; const job = await runtime.service.create("local", "none", request, new AbortController().signal); await runtime.worker.runOnce(new AbortController().signal);
     expect(visionCalls).toBe(0); expect(runtime.service.get(job.id)).toMatchObject({ state: "completed", cleanupStatus: "done" }); const attachments = path.join(vaultPath, "_staging", "Inbox", "attachments"); expect(readdirSync(attachments)).toEqual([]); runtime.close();
   });
+
+  it("skips vision configuration for audio with zero frame candidates", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "mscs-runtime-audio-")); const cacheRoot = path.join(root, "cache"); const vaultPath = path.join(root, "vault"); mkdirSync(cacheRoot); mkdirSync(vaultPath);
+    writeFileSync(path.join(root, "mscs.config.yaml"), [`cacheRoot: ${JSON.stringify(cacheRoot)}`, "obsidian:", `  vaultPath: ${JSON.stringify(vaultPath)}`, "models:", "  transcription: { provider: openai, model: t }", "  vision: { provider: openai, model: v }", "  summary: { provider: openai, model: s }", "connectors:", "  obsidian: { enabled: true }", ""].join("\n"));
+    const descriptor = { kind: "local" as const, contentId: "audio", title: "audio.mp3", canonicalUrl: "https://local.invalid/audio", canProcess: true, media: "audio" as const };
+    const runtime = await (await import("../../src/runtime/default.js")).createMscsRuntime({ cwd: root, environment: {}, dependencies: {
+      connectors: { local: { async inspect() { return descriptor; }, async acquire(_input, targetDir) { const file = path.join(targetDir, "input.mp3"); writeFileSync(file, "input"); return { descriptor, files: [file] }; } } },
+      mediaProcessorFactory: () => ({ async prepare(_input, targetDir) { const generated = path.join(targetDir, ".media-ready-audio"); mkdirSync(path.join(generated, "frames"), { recursive: true }); const audioPath = path.join(generated, "audio.wav"); writeFileSync(audioPath, "audio"); return { audioPath, durationMs: 1_000, candidates: [], warnings: [] }; } }),
+      transcriptionProvider: { async transcribe() { return [{ startMs: 0, endMs: 1_000, text: "audio evidence" }]; } },
+      summaryProvider: { async summarize({ frames }) { expect(frames).toEqual([]); return { abstract: "Audio summary", abstractEvidence: [{ timestampMs: 500, sourceQuote: "audio evidence" }], sections: [], cards: [] }; } },
+    } });
+    const request = { summaryInstructions: "Summarize audio", obsidian: { project: "Inbox", tags: ["audio"] }, screenshots: { policy: "key" as const, maxCount: 3 } }; const job = await runtime.service.create("local", "audio", request, new AbortController().signal);
+    await runtime.worker.runOnce(new AbortController().signal);
+    expect(runtime.service.get(job.id)).toMatchObject({ state: "completed", cleanupStatus: "done" }); runtime.close();
+  });
 });
