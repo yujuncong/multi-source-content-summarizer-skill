@@ -23,6 +23,13 @@ describe("Feishu bot delivery", () => {
     await expect(delivery.deliver(input)).rejects.toThrow(/transport/i); await expect(delivery.deliver(input)).resolves.toEqual({ messageId: "message-text", fileMessageId: "message-file", fileKey: "file-1" });
     expect(calls.filter((url) => url.endsWith("/im/v1/files"))).toHaveLength(1); expect(fetcher.mock.calls.filter(([, init]) => String(init?.body).includes('"msg_type":"text"'))).toHaveLength(1);
     expect(uuids.every((uuid) => uuid.length <= 50)).toBe(true);
+    const textBody = JSON.parse(String(fetcher.mock.calls.find(([, init]) => String(init?.body).includes('"msg_type":"text"'))![1]!.body)) as { content: string }; expect(JSON.parse(textBody.content)).toEqual({ text: "summary" });
+  });
+
+  it("limits the final escaped bot HTTP JSON body while preserving the complete attachment", async () => {
+    let finalBody = ""; let uploaded = ""; const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => { const url = String(input); if (url.endsWith("/auth/v3/tenant_access_token/internal")) return json({ code: 0, tenant_access_token: "token", expire: 7200 }); if (url.endsWith("/im/v1/files")) { uploaded = await ((init?.body as FormData).get("file") as Blob).text(); return json({ code: 0, data: { file_key: "f" } }); } const parsed = JSON.parse(String(init?.body)) as { msg_type: string }; if (parsed.msg_type === "text") finalBody = String(init?.body); return json({ code: 0, data: { message_id: parsed.msg_type === "text" ? "m" : "fm" } }); });
+    const markdown = `# 标题\n${'"\\\\\n中文🙂'.repeat(40_000)}`; const attachmentText = `完整附件\n${markdown}`; const delivery = new FeishuBotDelivery({ appId: "a", appSecret: "s", target: { type: "chat_id", id: "oc_a" }, fetcher, steps: { get: () => undefined, put: () => undefined } }); await delivery.deliver({ digestKey: "feishu:oc_a:2026-07-15", markdown, attachmentPath: "C:\\private\\digest.md", attachment: new TextEncoder().encode(attachmentText), signal: new AbortController().signal });
+    expect(Buffer.byteLength(finalBody, "utf8")).toBeLessThanOrEqual(150 * 1024); const outer = JSON.parse(finalBody) as { content: string }; const inner = JSON.parse(outer.content) as { text: string }; expect(inner.text).toContain("完整内容见附件"); expect(inner.text).not.toContain("�"); expect(uploaded).toBe(attachmentText);
   });
 
   it("validates HTTP and business codes, honors Retry-After and never leaks secrets", async () => {
