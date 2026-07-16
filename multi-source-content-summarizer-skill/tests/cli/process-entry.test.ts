@@ -47,14 +47,14 @@ describe("real CLI process entry", () => {
       "openai", "no", "transcribe-model",
       "openai", "no", "vision-model",
       "openai", "no", "summary-model",
-      "no", "no", "no", "no", "no",
+      "yes", "process-ai-key", "no", "no", "no", "no", "no",
     ]);
 
     expect(setup.code, setup.stderr).toBe(0);
     expect(existsSync(path.join(directory, "mscs.config.yaml"))).toBe(true);
     expect(readFileSync(path.join(directory, "mscs.config.yaml"), "utf8")).toContain("cacheRoot:");
     expect(readFileSync(path.join(directory, "mscs.config.yaml"), "utf8")).toContain("obsidian:");
-    expect(readFileSync(path.join(directory, ".env"), "utf8")).toBe("");
+    expect(readFileSync(path.join(directory, ".env"), "utf8")).toContain("AI_API_KEY");
     const secret = "must-not-appear";
     writeFileSync(path.join(directory, ".env"), `X_USER_ACCESS_TOKEN=${secret}\n`, "utf8");
 

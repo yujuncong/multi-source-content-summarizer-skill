@@ -28,6 +28,8 @@ import { SafeProcessRunner } from "../sources/process-runner.js";
 import { WebConnector } from "../sources/web/connector.js";
 import { XConnector } from "../sources/x/connector.js";
 import { LocalFileConnector } from "../sources/local/connector.js";
+import { parseTimedSubtitles } from "../sources/subtitles.js";
+import { renameDirectoryWithRetry } from "./files.js";
 
 type Environment = Readonly<Record<string, string | undefined>>;
 export interface RuntimeDependencies {
@@ -88,10 +90,13 @@ function pipeline(config: AppConfig, repository: JobRepository, sourceConnectors
       return connector.acquire({ source: sourceLocator, signal }, targetDir);
     },
     async transcribe({ acquired, targetDir, signal }) {
-      if (!acquired.files.length) return { transcript: [] as TranscriptSegment[], files: [] };
+      const subtitles = acquired.artifacts?.filter((artifact) => artifact.kind === "timed-subtitles") ?? [];
+      if (subtitles.length) { const transcript = (await Promise.all(subtitles.map(async (artifact) => parseTimedSubtitles(await readFile(artifact.path, "utf8"), artifact.format)))).flat().sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs); return { transcript, files: [] }; }
+      const media = acquired.artifacts?.find((artifact) => artifact.kind === "media") ?? (!acquired.artifacts && acquired.files[0] ? { kind: "media" as const, path: acquired.files[0], mediaType: acquired.descriptor.media === "audio" ? "audio" as const : "video" as const, screenshotAuthorized: acquired.descriptor.kind === "local" || acquired.descriptor.kind === "baidu" } : undefined);
+      if (!media) return { transcript: [] as TranscriptSegment[], files: [] };
       const ready = path.join(targetDir, ".mscs-transcribe-ready"); await removeOwnedDirectory(targetDir, ready);
-      const prepared = await (dependencies.mediaProcessorFactory?.(signal) ?? new MediaProcessor({ signal })).prepare(acquired.files[0]!, targetDir); const generatedRoot = path.dirname(prepared.audioPath);
-      await rename(generatedRoot, ready);
+      const prepared = await (dependencies.mediaProcessorFactory?.(signal) ?? new MediaProcessor({ signal })).prepare(media.path, targetDir); const generatedRoot = path.dirname(prepared.audioPath);
+      await renameDirectoryWithRetry(generatedRoot, ready, { signal });
       const audioPath = path.join(ready, path.relative(generatedRoot, prepared.audioPath)); const candidates = [];
       for (let index = 0; index < prepared.candidates.length; index += 1) {
         const candidate = prepared.candidates[index]!; const current = path.join(ready, path.relative(generatedRoot, candidate.path)); const renamed = path.join(path.dirname(current), `${candidate.timestampMs}-${index}.jpg`); await rename(current, renamed); candidates.push({ ...candidate, path: renamed });
@@ -102,13 +107,21 @@ function pipeline(config: AppConfig, repository: JobRepository, sourceConnectors
       } catch (error) { await removeOwnedDirectory(targetDir, ready); throw error; }
     },
     async analyze({ targetDir, signal, acquired, request }) {
-      if (!acquired.files.length) return { frames: [] as FrameEvidence[], files: [] };
+      const media = acquired.artifacts?.find((artifact) => artifact.kind === "media") ?? (!acquired.artifacts && acquired.files[0] ? { kind: "media" as const, screenshotAuthorized: acquired.descriptor.kind === "local" || acquired.descriptor.kind === "baidu" } : undefined);
+      if (!media?.screenshotAuthorized) return { frames: [] as FrameEvidence[], files: [] };
       if (request.screenshots.policy === "none" || request.screenshots.maxCount === 0) return { frames: [] as FrameEvidence[], files: [] };
       const frameDir = path.join(targetDir, ".mscs-transcribe-ready", "frames"); const names = await readdir(frameDir); const candidates = names.map((name) => { const match = /^(\d+)-\d+\.jpg$/i.exec(name); return match ? { path: path.join(frameDir, name), timestampMs: Number(match[1]) } : undefined; }).filter((item): item is { path: string; timestampMs: number } => item !== undefined).sort((a, b) => a.timestampMs - b.timestampMs).slice(0, request.screenshots.maxCount);
       if (!candidates.length) return { frames: [] as FrameEvidence[], files: [] };
       const provider = dependencies.visionProvider ?? createVisionProvider(vision() as unknown as Parameters<typeof createVisionProvider>[0]); return analyzeFramesWithProvider(candidates, targetDir, provider, signal);
     },
-    async summarize({ source, request, acquired, transcript, frames, signal }) { const provider = dependencies.summaryProvider ?? createSummaryProvider(summary()); return provider.summarize({ source, transcript, frames, ...(acquired.text ? { sourceText: acquired.text } : {}), instructions: request.summaryInstructions, signal }); },
+    async summarize({ source, request, acquired, transcript, frames, signal }) {
+      const provider = dependencies.summaryProvider ?? createSummaryProvider(summary());
+      const texts = acquired.artifacts?.filter((artifact) => artifact.kind === "text").map((artifact) => artifact.text) ?? [];
+      const sourceParts = texts.length ? texts : acquired.text ? [acquired.text] : [];
+      if (acquired.sourceContext) sourceParts.push(JSON.stringify({ sourceContext: acquired.sourceContext }));
+      const sourceText = sourceParts.join("\n\n");
+      return provider.summarize({ source, transcript, frames, ...(sourceText ? { sourceText } : {}), instructions: request.summaryInstructions, signal });
+    },
     async publish({ source, request, summary: result, transcript, versionHash, signal }) { if (!output) throw new AppError({ code: "OBSIDIAN_DISABLED", retryable: false, publicMessage: "Obsidian publishing is disabled" }); return output.publish({ source, summary: result, signal }, { versionHash, transcriptReference: `${transcript.length} timestamped segments`, project: request.obsidian.project, tags: request.obsidian.tags }); },
     async cleanup({ jobId, retainedPaths }) { await cache.cleanupJob(jobId, retainedPaths); },
   };

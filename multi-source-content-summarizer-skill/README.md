@@ -37,7 +37,7 @@ Copy-Item -Recurse -Force .\skills\multi-source-content-summarizer $destination
 
 Re-run the copy after updating the repository. The MCP runtime remains in the cloned repository; the installed Skill contains the workflow and setup reference that tell Codex when and how to call it.
 
-Choose `openai` or `openai-compatible` independently for transcription, vision, and summary. Use `TRANSCRIPTION_API_KEY`, `VISION_API_KEY`, and `SUMMARY_API_KEY`; `AI_API_KEY` is only a fallback. Each capability keeps its own model ID and optional HTTPS `baseUrl`, so later providers can be added behind the existing capability interfaces without changing the job pipeline.
+Choose `openai` or `openai-compatible` independently for transcription, vision, and summary. Setup explicitly asks whether to use one shared AI key (`AI_API_KEY`) or separate `TRANSCRIPTION_API_KEY`, `VISION_API_KEY`, and `SUMMARY_API_KEY` values. Each secret is collected with terminal echo suppressed, preserved on rerun unless replaced, and never written to YAML. Setup is explicitly unverified until `mscs doctor` succeeds; do not process sources before that check. Each capability keeps its own model ID and optional HTTPS `baseUrl`, so later providers can be added behind the existing capability interfaces without changing the job pipeline.
 
 The doctor exits successfully when optional external capabilities are not configured and reports them as `disabled`. An enabled capability that fails authentication, binary, filesystem, or endpoint checks is reported as failed.
 
@@ -72,7 +72,7 @@ Codex local clients share `~/.codex/config.toml`; a trusted project may instead 
 command = "node"
 args = ["/absolute/path/to/multi-source-content-summarizer-skill/dist/bin/mcp.js"]
 cwd = "/absolute/path/to/multi-source-content-summarizer-skill"
-env_vars = ["TRANSCRIPTION_API_KEY", "VISION_API_KEY", "SUMMARY_API_KEY", "BAIDU_ACCESS_TOKEN", "X_USER_ACCESS_TOKEN", "FEISHU_APP_SECRET"]
+env_vars = ["AI_API_KEY", "TRANSCRIPTION_API_KEY", "VISION_API_KEY", "SUMMARY_API_KEY", "BAIDU_ACCESS_TOKEN", "X_USER_ACCESS_TOKEN", "FEISHU_APP_SECRET"]
 ```
 
 Or add the server with the CLI:
@@ -87,9 +87,9 @@ Restart the Codex client after editing configuration and verify with `/mcp` or `
 ## Sources and credentials
 
 - Local file: pass an absolute path with `kind: "local"`. Only supported regular audio/video files are copied; relative paths, symlinks, junctions, and unsupported extensions are rejected.
-- Baidu Netdisk: create a Baidu developer application and register one exact fixed loopback callback such as `http://127.0.0.1:53682/oauth/baidu/callback`. Complete the authorization-code flow in the official app, request read-only scopes, then store only the resulting access token as `BAIDU_ACCESS_TOKEN`. Use `baidu:path:/folder/video.mp4` or `baidu:file:123456`.
-- Bilibili: install `yt-dlp`; only process content you are authorized to access and permitted to download. Public metadata/subtitles are preferred. No CAPTCHA, login, DRM, paywall, or access-control bypass is attempted.
-- X: use an OAuth 2.0 PKCE user-context token with `tweet.read` and `users.read` as `X_USER_ACCESS_TOKEN`. Version 1 does not accept app-only write or account-management credentials.
+- Baidu Netdisk: create a Baidu developer application and register one exact fixed loopback callback such as `http://127.0.0.1:53682/oauth/baidu/callback`. Complete the authorization-code flow in the official app, request read-only scopes, then store only the resulting access token as `BAIDU_ACCESS_TOKEN`. Use `baidu:path:/folder/video.mp4` or `baidu:file:123456`. Text, PDF, and DOCX primary files or accessible same-name note sidecars bypass FFmpeg; PDF/DOCX extraction is local and bounded by file, page, ZIP-entry, decompression, and text limits.
+- Bilibili: install `yt-dlp`; only public Bilibili ingestion is shipped in version 1. Platform subtitles are parsed directly into timestamped segments. Media is downloaded only when no subtitles are available and the user is authorized and platform rules permit it; screenshots are analyzed only from that actual media. This release does not support authenticated Bilibili sessions or cookies.
+- X: use an OAuth 2.0 PKCE user-context token with `tweet.read` and `users.read` as `X_USER_ACCESS_TOKEN`. Thread acquisition keeps only posts by the root author and excludes third-party replies. Attached X media is retained as bounded, untrusted metadata-only context; version 1 does not download X media.
 - Web: only public HTTP(S) articles are accepted; redirects, DNS results, response size, login/paywall signals, and SSRF targets are checked.
 
 Detailed least-privilege setup and troubleshooting are in [the setup reference](skills/multi-source-content-summarizer/references/setup.md).

@@ -29,7 +29,7 @@ function fixture(options: { failing?: boolean; digest?: boolean } = {}) {
   };
   const cleanup = vi.fn(async () => ({ deferredUntil: null }));
   const digest = options.digest ? {
-    preview: vi.fn(async () => ({ digestId: "digest-2026-07-15", date: "2026-07-15", itemCount: 1 })),
+    preview: vi.fn(async () => ({ digestId: "digest-2026-07-15", date: "2026-07-15", itemCount: 1, markdown: `private digest ${root}`, title: "secret", path: root, failures: [{ detail: "raw" }] })),
     send: vi.fn(async () => ({ digestId: "digest-2026-07-15", sent: true })),
   } : undefined;
   const service = new JobService({ repository, connectors: { web: connector }, cleanup: { cleanup }, digest });
@@ -116,5 +116,20 @@ describe("MCP content tools", () => {
       const result = await definitions.find((item) => item.name === name)!.handler({ date: "2026-07-15" }, new AbortController().signal);
       expect(result.isError).toBe(true); expect(text(result)).toMatchObject({ error: { code: "DIGEST_UNAVAILABLE" } });
     }
+  });
+
+  it("serializes preview_digest through an explicit public DTO", async () => {
+    const value = fixture({ digest: true });
+    const preview = createContentToolDefinitions(value.service).find((item) => item.name === "preview_digest")!;
+    const response = text(await preview.handler({ date: "2026-07-15" }, new AbortController().signal));
+    expect(response).toEqual({ ok: true, digest: { digestId: "digest-2026-07-15", date: "2026-07-15", itemCount: 1 } });
+    expect(JSON.stringify(response)).not.toMatch(/private digest|secret|failures|markdown|path|raw/);
+  });
+
+  it("persists only canonical credential-free public reacquisition locators", async () => {
+    const value = fixture(); const create = createContentToolDefinitions(value.service).find((item) => item.name === "create_job")!;
+    await create.handler({ kind: "web", source: "https://example.com/item-1?access_token=private&signature=signed#secret", request }, new AbortController().signal);
+    expect(value.repository.list()[0]!.sourceLocator).toBe("https://example.com/item-1");
+    expect(JSON.stringify(value.repository.list())).not.toMatch(/private|signed|secret/);
   });
 });

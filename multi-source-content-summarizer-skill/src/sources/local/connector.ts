@@ -47,6 +47,6 @@ export class LocalFileConnector implements SourceConnector {
       const sourceAfter = await lstat(path.resolve(input.source));
       if (sourceAfter.dev !== bound.identity.dev || sourceAfter.ino !== bound.identity.ino || sourceAfter.size !== bound.identity.size || sourceAfter.mtimeMs !== bound.identity.mtimeMs || await hash(target, input.signal) !== descriptor.version?.hash) throw failure("LOCAL_COPY_INVALID", "Local source changed during acquisition or its copy failed verification");
     } catch (error) { if (!copied && (error as NodeJS.ErrnoException).code === "EEXIST") throw failure("LOCAL_TARGET_EXISTS", "Local job target already exists"); if (copied) await unlink(target).catch(() => undefined); throw error; }
-    return { descriptor, files: [target] };
+    return { descriptor, files: [target], artifacts: [{ kind: "media", path: target, mediaType: descriptor.media === "audio" ? "audio" : "video", screenshotAuthorized: true }] };
   }
 }

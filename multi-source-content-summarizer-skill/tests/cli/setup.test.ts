@@ -23,7 +23,7 @@ describe("runSetup", () => {
       "openai", "yes", "transcribe-model",
       "openai-compatible", "https://vision.example.test/v1", "yes", "manual-vision",
       "openai", "yes", "summary-model",
-      "no", "no", "no", "no", "no",
+      "yes", "shared-ai", "no", "no", "no", "no", "no",
     ]);
 
     await runSetup(io, fakeProbes());
@@ -37,7 +37,7 @@ describe("runSetup", () => {
       "openai", "yes", "discovered-transcription",
       "openai-compatible", "https://vision.example.test/v1", "yes", "manual-vision",
       "openai", "yes", "discovered-summary",
-      "no", "no", "no", "no", "no",
+      "yes", "shared-ai", "no", "no", "no", "no", "no",
     ]);
     const probes = fakeProbes();
 
@@ -60,14 +60,35 @@ describe("runSetup", () => {
     ]);
   });
 
+  it("securely collects independent AI capability keys and enables public Bilibili without cookies", async () => {
+    const io = new ScriptedPromptIo([
+      "openai", "no", "t", "openai", "no", "v", "openai", "no", "s",
+      "no", "transcription-secret", "vision-secret", "summary-secret",
+      "no", "no", "yes", "no", "no",
+    ]);
+    const result = await runSetup(io, fakeProbes()); io.assertExhausted();
+    expect(result.connectors.bilibili).toEqual({ enabled: true });
+    expect(result.secrets).toMatchObject({ transcriptionApiKey: "transcription-secret", visionApiKey: "vision-secret", summaryApiKey: "summary-secret" });
+    expect(io.questions.join("\n")).not.toMatch(/Bilibili.*cookie|authenticated mode/i);
+    expect(JSON.stringify(result)).not.toMatch(/transcription-secret|vision-secret|summary-secret/);
+  });
+
+  it("supports an explicit shared AI key choice", async () => {
+    const io = new ScriptedPromptIo(["openai", "no", "t", "openai", "no", "v", "openai", "no", "s", "yes", "shared-secret", "no", "no", "no", "no", "no"]);
+    const result = await runSetup(io, fakeProbes()); io.assertExhausted();
+    expect(result.secrets.aiApiKey).toBe("shared-secret");
+    expect(result.secrets.transcriptionApiKey).toBeUndefined();
+  });
+
   it("asks for connector credentials only after the connector is enabled", async () => {
     const io = new ScriptedPromptIo([
       "openai", "no", "transcribe-model",
       "openai", "no", "vision-model",
       "openai", "no", "summary-model",
+      "yes", "shared-ai",
       "yes", "baidu-access-token",
       "yes", "x-read-token",
-      "yes", "bili-cookie",
+      "yes",
       "yes", "C:/notes/vault",
       "yes", "app-bot", "feishu-app", "feishu-secret", "chat_id", "oc_chat",
     ]);
@@ -81,11 +102,11 @@ describe("runSetup", () => {
     expect(result.connectors.baidu).toEqual({ enabled: true, authMode: "oauth2-access-token" });
     expect(result.connectors.feishu).toEqual({ enabled: true, authMode: "app-bot", appId: "feishu-app", targetType: "chat_id", targetId: "oc_chat", schedule: "0 10 * * *", timezone: "Asia/Shanghai" });
     expect(result.secrets.baiduAccessToken).toBe("baidu-access-token");
-    expect(JSON.stringify(result)).not.toMatch(/baidu-access-token|x-read-token|bili-cookie|feishu-secret/);
+    expect(JSON.stringify(result)).not.toMatch(/shared-ai|baidu-access-token|x-read-token|feishu-secret/);
   });
 
   it("configures verified lark-cli user mode without requesting app credentials", async () => {
-    const io = new ScriptedPromptIo(["openai", "no", "t", "openai", "no", "v", "openai", "no", "s", "no", "no", "no", "no", "yes", "lark-cli-user", "verified", "open_id", "ou_a"]); const result = await runSetup(io, fakeProbes()); io.assertExhausted();
+    const io = new ScriptedPromptIo(["openai", "no", "t", "openai", "no", "v", "openai", "no", "s", "yes", "shared-ai", "no", "no", "no", "no", "yes", "lark-cli-user", "verified", "open_id", "ou_a"]); const result = await runSetup(io, fakeProbes()); io.assertExhausted();
     expect(result.connectors.feishu).toMatchObject({ enabled: true, authMode: "lark-cli-user", targetType: "open_id", targetId: "ou_a" }); expect(result.secrets.feishuAppSecret).toBeUndefined(); expect(io.questions.join("\n")).toMatch(/auth status --verify.*im:message\.send_as_user/i);
   });
 
@@ -110,7 +131,7 @@ describe("runSetup", () => {
       "openai", "yes", "safe-model",
       "openai", "no", "vision-model",
       "openai", "no", "summary-model",
-      "no", "no", "no", "no", "no",
+      "yes", "shared-ai", "no", "no", "no", "no", "no",
     ]);
 
     await runSetup(io, probes);

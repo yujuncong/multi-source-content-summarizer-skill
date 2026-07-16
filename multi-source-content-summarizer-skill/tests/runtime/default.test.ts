@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 
 import { trustedRuntimeModuleUrl } from "../../src/bin/runtime-module.js";
 import { analyzeFramesWithProvider } from "../../src/runtime/default.js";
+import { BaiduConnector } from "../../src/sources/baidu/connector.js";
 
 describe("turnkey runtime", () => {
   it("preserves real candidate timestamps through the configured vision provider", async () => {
@@ -69,7 +70,7 @@ describe("turnkey runtime", () => {
     const descriptor = { kind: "web" as const, contentId: "article", title: "Article", canonicalUrl: "https://example.com/article", canProcess: true, media: "text" as const };
     const { createMscsRuntime } = await import("../../src/runtime/default.js");
     const runtime = await createMscsRuntime({ cwd: root, environment: {}, dependencies: {
-      connectors: { web: { async inspect() { return descriptor; }, async acquire() { return { descriptor, files: [], text: quoted }; } } },
+      connectors: { web: { async inspect() { return descriptor; }, async acquire() { return { descriptor, files: [], text: quoted, artifacts: [{ kind: "text" as const, text: quoted, provenance: "web" as const }] }; } } },
       summaryProvider: { async summarize(input) { instructions = input.instructions ?? ""; const evidence = [{ sourceQuote: quoted }]; return { abstract: "Web summary", abstractEvidence: evidence, sections: [], cards: [] }; } },
     } });
     const request = { summaryInstructions: "Focus on durable decisions", obsidian: { project: "Research", tags: ["web", "evidence"] }, screenshots: { policy: "none" as const, maxCount: 0 } };
@@ -77,6 +78,36 @@ describe("turnkey runtime", () => {
     expect(runtime.service.get(job.id)).toMatchObject({ state: "completed" }); expect(instructions).toBe(request.summaryInstructions);
     const sources = path.join(vaultPath, "_staging", "Research", "Sources"); const sourceNote = path.join(sources, readdirSync(sources).find((name) => name.endsWith(".md"))!);
     const note = readFileSync(sourceNote, "utf8"); expect(note).toContain("tags:"); expect(note).toContain("evidence"); expect(note).toContain(quoted); runtime.close();
+  });
+
+  it("completes subtitle-first Bilibili without sending VTT through FFmpeg or invoking vision without media", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "mscs-runtime-subs-")); const cacheRoot = path.join(root, "cache"); const vaultPath = path.join(root, "vault"); mkdirSync(cacheRoot); mkdirSync(vaultPath);
+    writeFileSync(path.join(root, "mscs.config.yaml"), [`cacheRoot: ${JSON.stringify(cacheRoot)}`, "obsidian:", `  vaultPath: ${JSON.stringify(vaultPath)}`, "models:", "  transcription: { provider: openai, model: t }", "  vision: { provider: openai, model: v }", "  summary: { provider: openai, model: s }", "connectors:", "  obsidian: { enabled: true }", ""].join("\n"));
+    const descriptor = { kind: "bilibili" as const, contentId: "BV1xx411c7mD", title: "Subtitle", canonicalUrl: "https://www.bilibili.com/video/BV1xx411c7mD", canProcess: true, media: "video" as const }; let mediaCalls = 0; let visionCalls = 0;
+    const runtime = await (await import("../../src/runtime/default.js")).createMscsRuntime({ cwd: root, environment: {}, dependencies: {
+      connectors: { bilibili: { async inspect() { return descriptor; }, async acquire(_input, targetDir) { const subtitle = path.join(targetDir, "source.vtt"); writeFileSync(subtitle, "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nsubtitle evidence\n"); return { descriptor, files: [subtitle], artifacts: [{ kind: "timed-subtitles", path: subtitle, format: "vtt", provenance: "platform" }] }; } } },
+      mediaProcessorFactory: () => ({ async prepare() { mediaCalls += 1; throw new Error("must not run"); } }), visionProvider: { async analyze() { visionCalls += 1; return []; } },
+      summaryProvider: { async summarize({ transcript }) { expect(transcript).toEqual([{ startMs: 1_000, endMs: 2_000, text: "subtitle evidence" }]); return { abstract: "Subtitle summary", abstractEvidence: [{ timestampMs: 1_500, sourceQuote: "subtitle evidence" }], sections: [], cards: [] }; } },
+    } });
+    const request = { summaryInstructions: "x", obsidian: { project: "Inbox", tags: [] }, screenshots: { policy: "key" as const, maxCount: 3 } }; const job = await runtime.service.create("bilibili", descriptor.canonicalUrl, request, new AbortController().signal); await runtime.worker.runOnce(new AbortController().signal);
+    expect(runtime.service.get(job.id)).toMatchObject({ state: "completed" }); expect(mediaCalls).toBe(0); expect(visionCalls).toBe(0); runtime.close();
+  });
+
+  it("completes Baidu text acquisition through bundled runtime and verified Obsidian publication", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "mscs-runtime-baidu-")); const cacheRoot = path.join(root, "cache"); const vaultPath = path.join(root, "vault"); mkdirSync(cacheRoot); mkdirSync(vaultPath);
+    writeFileSync(path.join(root, "mscs.config.yaml"), [`cacheRoot: ${JSON.stringify(cacheRoot)}`, "obsidian:", `  vaultPath: ${JSON.stringify(vaultPath)}`, "models:", "  transcription: { provider: openai, model: t }", "  vision: { provider: openai, model: v }", "  summary: { provider: openai, model: s }", "connectors:", "  obsidian: { enabled: true }", ""].join("\n"));
+    const file = { fsId: 77, path: "/private/ai-note.txt", name: "ai-note.txt", size: 20 };
+    const connector = new BaiduConnector({ client: { findFile: async () => file, listDirectory: async () => [file], download: async (_file: unknown, targetDir: string) => { const target = path.join(targetDir, "ai-note.txt"); writeFileSync(target, "Baidu note evidence"); return target; } } as never });
+    const runtime = await (await import("../../src/runtime/default.js")).createMscsRuntime({ cwd: root, environment: {}, dependencies: { connectors: { baidu: connector }, summaryProvider: { async summarize({ sourceText, frames }) { expect(sourceText).toContain("Baidu note evidence"); expect(frames).toEqual([]); return { abstract: "Baidu summary", abstractEvidence: [{ sourceQuote: "Baidu note evidence" }], sections: [], cards: [] }; } } } });
+    const request = { summaryInstructions: "x", obsidian: { project: "Baidu", tags: [] }, screenshots: { policy: "key" as const, maxCount: 3 } }; const job = await runtime.service.create("baidu", "baidu:file:77", request, new AbortController().signal); await runtime.worker.runOnce(new AbortController().signal);
+    expect(runtime.service.get(job.id)).toMatchObject({ state: "completed", source: { canonicalUrl: "https://pan.baidu.com/disk/main" } }); const notes = path.join(vaultPath, "_staging", "Baidu", "Sources"); expect(readFileSync(path.join(notes, readdirSync(notes)[0]!), "utf8")).toContain("https://pan.baidu.com/disk/main"); runtime.close();
+  });
+
+  it("passes bounded X media metadata to summary only as untrusted metadata-only source context", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "mscs-runtime-x-meta-")); const cacheRoot = path.join(root, "cache"); const vaultPath = path.join(root, "vault"); mkdirSync(cacheRoot); mkdirSync(vaultPath); writeFileSync(path.join(root, "mscs.config.yaml"), [`cacheRoot: ${JSON.stringify(cacheRoot)}`, "obsidian:", `  vaultPath: ${JSON.stringify(vaultPath)}`, "models:", "  transcription: { provider: openai, model: t }", "  vision: { provider: openai, model: v }", "  summary: { provider: openai, model: s }", "connectors:", "  obsidian: { enabled: true }", ""].join("\n"));
+    const descriptor = { kind: "x" as const, contentId: "123", title: "post", canonicalUrl: "https://x.com/i/status/123", canProcess: true, media: "mixed" as const }; const text = "root author text";
+    const runtime = await (await import("../../src/runtime/default.js")).createMscsRuntime({ cwd: root, environment: {}, dependencies: { connectors: { x: { async inspect() { return descriptor; }, async acquire() { return { descriptor, files: [], text, artifacts: [{ kind: "text" as const, text, provenance: "platform-api" as const }], sourceContext: { mediaAcquisition: "metadata-only" as const, media: [{ mediaKey: "3_1", type: "photo", url: "https://pbs.twimg.com/a.jpg" }] } }; } } }, summaryProvider: { async summarize({ sourceText }) { expect(sourceText).toContain("root author text"); expect(sourceText).toContain("metadata-only"); expect(sourceText).toContain("3_1"); return { abstract: "X summary", abstractEvidence: [{ sourceQuote: "root author text" }], sections: [], cards: [] }; } } } });
+    const job = await runtime.service.create("x", descriptor.canonicalUrl, { summaryInstructions: "x", obsidian: { project: "X", tags: [] }, screenshots: { policy: "none", maxCount: 0 } }, new AbortController().signal); await runtime.worker.runOnce(new AbortController().signal); expect(runtime.service.get(job.id).state).toBe("completed"); runtime.close();
   });
 
   it("removes owned media staging when transcription provider fails before artifact registration", async () => {

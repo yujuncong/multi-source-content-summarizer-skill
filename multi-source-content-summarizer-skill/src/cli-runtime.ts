@@ -34,7 +34,6 @@ function secretEnvironmentName(key: string): string {
   const names: Record<string, string> = {
     baiduAccessToken: "BAIDU_ACCESS_TOKEN",
     xUserAccessToken: "X_USER_ACCESS_TOKEN",
-    bilibiliCookie: "BILIBILI_COOKIE",
     feishuAppSecret: "FEISHU_APP_SECRET",
   };
   return names[key] ?? key.replace(/([a-z])([A-Z])/g, "$1_$2").toUpperCase();
@@ -102,7 +101,7 @@ async function pruneBackups(filePath: string, maximum: number, mode?: number): P
 }
 
 function mergeEnvironment(existing: string | undefined, secrets: Readonly<Record<string, string>>): string {
-  const managedNames = new Set(["BAIDU_ACCESS_TOKEN", "X_USER_ACCESS_TOKEN", "BILIBILI_COOKIE", "FEISHU_APP_SECRET"]);
+  const managedNames = new Set(["AI_API_KEY", "TRANSCRIPTION_API_KEY", "VISION_API_KEY", "SUMMARY_API_KEY", "BAIDU_ACCESS_TOKEN", "X_USER_ACCESS_TOKEN", "FEISHU_APP_SECRET"]);
   const replacements = new Map(Object.entries(secrets).map(([key, value]) => [secretEnvironmentName(key), value]));
   if ((existing === undefined || existing.length === 0) && replacements.size === 0) return "";
   const emitted = new Set<string>();
@@ -111,7 +110,8 @@ function mergeEnvironment(existing: string | undefined, secrets: Readonly<Record
     if (!match || !managedNames.has(match[1]!)) return [line];
     const name = match[1]!;
     const replacement = replacements.get(name);
-    if (replacement === undefined || emitted.has(name)) return [];
+    if (replacement === undefined) return [line];
+    if (emitted.has(name)) return [];
     emitted.add(name);
     return [`${name}=${JSON.stringify(replacement)}`];
   });
@@ -232,7 +232,6 @@ async function loadDoctorConfig(cwd: string, environment: Readonly<Record<string
       summaryApiKey: env.SUMMARY_API_KEY,
       baiduAccessToken: env.BAIDU_ACCESS_TOKEN,
       xUserAccessToken: env.X_USER_ACCESS_TOKEN,
-      bilibiliCookie: env.BILIBILI_COOKIE,
       feishuAppSecret: env.FEISHU_APP_SECRET,
     }),
   });
@@ -283,7 +282,7 @@ export async function runCli(
         { timeoutMs },
       );
       await writeSetupFiles(result, cwd);
-      io.writeOutput("Wrote mscs.config.yaml and .env. Secrets were not displayed.");
+      io.writeOutput("Wrote mscs.config.yaml and .env. Secrets were not displayed. Setup remains unverified: run `mscs doctor` successfully before processing sources.");
       return 0;
     } catch {
       io.writeError("Setup failed. No secret value was displayed.");

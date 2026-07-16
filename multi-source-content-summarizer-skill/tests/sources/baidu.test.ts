@@ -224,6 +224,14 @@ describe("Baidu read-only client", () => {
 });
 
 describe("Baidu connector notes", () => {
+  it("uses a stable official public source reference without exposing private Netdisk paths", async () => {
+    const file: BaiduFile = { fsId: 42, path: "/private/course/lesson.mp4", name: "lesson.mp4", size: 5 };
+    const client = { findFile: vi.fn(async () => file), listDirectory: vi.fn(async () => [file]), download: vi.fn() };
+    const inspected = await new BaiduConnector({ client: client as never }).inspect({ source: "baidu:path:/private/course/lesson.mp4", signal: new AbortController().signal });
+    expect(inspected.canonicalUrl).toBe("https://pan.baidu.com/disk/main");
+    expect(JSON.stringify(inspected)).not.toContain("/private/course");
+  });
+
   it("downloads an accessible same-directory sidecar and marks it original", async () => {
     const files: BaiduFile[] = [
       { fsId: 1, path: "/course/lesson.mp4", name: "lesson.mp4", size: 5 },
@@ -269,5 +277,14 @@ describe("Baidu connector notes", () => {
     const connector = new BaiduConnector({ client: client as never, noteSuffixes: [".MD"], maxTextNoteBytes: 4 });
     await expect(connector.acquire({ source: "baidu:file:1", signal: new AbortController().signal }, path.join(root, "job"))).rejects.toMatchObject({ code: "BAIDU_NOTE_TOO_LARGE" });
     expect(client.download).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["pdf", "docx"] as const)("extracts bounded %s sidecar text with provenance", async (format) => {
+    const media: BaiduFile = { fsId: 1, path: "/course/lesson.mp4", name: "lesson.mp4", size: 1 }; const note: BaiduFile = { fsId: 2, path: `/course/lesson.${format}`, name: `lesson.${format}`, size: 4 };
+    const root = temp(); mkdirSync(path.join(root, "job")); const extract = vi.fn(async () => `${format.toUpperCase()} note evidence`);
+    const client = { findFile: vi.fn(async () => media), listDirectory: vi.fn(async () => [media, note]), download: vi.fn(async (file: BaiduFile, dir: string) => { const target = path.join(dir, file.name); writeFileSync(target, "note"); return target; }) };
+    const acquired = await new BaiduConnector({ client: client as never, extractDocument: extract }).acquire({ source: "baidu:file:1", signal: new AbortController().signal }, path.join(root, "job"));
+    expect(extract).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`\\.${format}$`)), format, undefined);
+    expect(acquired.artifacts).toEqual(expect.arrayContaining([{ kind: "text", text: `${format.toUpperCase()} note evidence`, path: expect.stringMatching(new RegExp(`\\.${format}$`)), provenance: "original" }]));
   });
 });

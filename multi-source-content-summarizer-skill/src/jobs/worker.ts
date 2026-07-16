@@ -15,7 +15,14 @@ const sourceSchema = z.object({
   canProcess: z.boolean(), reason: z.string().max(8_192).optional(), media: z.enum(["video", "audio", "text", "mixed"]),
   version: z.object({ hash: z.string().max(512).optional(), etag: z.string().max(512).optional(), modifiedAt: z.string().max(128).optional(), sizeBytes: z.number().int().nonnegative().optional(), id: z.string().max(512).optional() }).strict().optional(),
 }).strict();
-const acquiredSchema = z.object({ descriptor: sourceSchema, files: z.array(z.string().min(1).max(32_768)).max(128), text: z.string().min(1).max(20_000_000).optional() }).strict().superRefine((value, context) => { if (value.files.length === 0 && !value.text) context.addIssue({ code: "custom", message: "Acquired source must contain a file or text" }); });
+const artifactSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("media"), path: z.string().min(1).max(32_768), mediaType: z.enum(["video", "audio"]), screenshotAuthorized: z.boolean() }).strict(),
+  z.object({ kind: z.literal("timed-subtitles"), path: z.string().min(1).max(32_768), format: z.enum(["vtt", "srt"]), provenance: z.enum(["platform", "user"]) }).strict(),
+  z.object({ kind: z.literal("text"), text: z.string().min(1).max(20_000_000), path: z.string().min(1).max(32_768).optional(), provenance: z.enum(["platform-api", "web", "local", "original", "exported"]) }).strict(),
+  z.object({ kind: z.literal("document"), path: z.string().min(1).max(32_768), format: z.enum(["pdf", "docx"]), provenance: z.enum(["original", "exported"]) }).strict(),
+]);
+const sourceContextSchema = z.object({ mediaAcquisition: z.literal("metadata-only").optional(), media: z.array(z.object({ mediaKey: z.string().max(256), type: z.string().max(64), url: z.string().url().max(2_048).optional() }).strict()).max(100).optional() }).strict();
+const acquiredSchema = z.object({ descriptor: sourceSchema, files: z.array(z.string().min(1).max(32_768)).max(128), text: z.string().min(1).max(20_000_000).optional(), artifacts: z.array(artifactSchema).max(256).optional(), sourceContext: sourceContextSchema.optional(), noteStrategy: z.enum(["original", "exported", "regenerate"]).optional(), notePath: z.string().min(1).max(32_768).optional() }).strict().superRefine((value, context) => { if (value.files.length === 0 && !value.text && !value.artifacts?.length) context.addIssue({ code: "custom", message: "Acquired source must contain an artifact" }); });
 const transcriptSchema = z.array(z.object({ startMs: z.number().int().nonnegative(), endMs: z.number().int().nonnegative(), text: z.string().min(1).max(1_000_000), speaker: z.string().max(1_024).optional() }).strict()).max(1_000_000);
 const evidenceSchema = z.object({ timestampMs: z.number().finite().nonnegative().optional(), framePath: z.string().max(32_768).optional(), sourceQuote: z.string().max(100_000).optional() }).strict();
 const frameSchema = z.array(z.object({ timestampMs: z.number().finite().nonnegative(), path: z.string().min(1).max(32_768), score: z.number().finite(), ocrText: z.string().max(1_000_000), reason: z.array(z.string().max(1_024)).max(128) }).strict()).max(10_000);

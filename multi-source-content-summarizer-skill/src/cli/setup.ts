@@ -29,7 +29,7 @@ export interface SetupResult {
   connectors: {
     baidu: { enabled: boolean; authMode?: "oauth2-access-token" };
     x: { enabled: boolean; authMode?: "oauth2-pkce-user" };
-    bilibili: { enabled: boolean; authMode?: "cookie" };
+    bilibili: { enabled: boolean };
     obsidian: { enabled: boolean; vaultPath?: string };
     feishu: { enabled: boolean; appId?: string; authMode?: "app-bot" | "lark-cli-user"; targetType?: "chat_id" | "open_id"; targetId?: string; schedule?: "0 10 * * *"; timezone?: "Asia/Shanghai" };
   };
@@ -94,6 +94,13 @@ export async function runSetup(
     summary: await selectModel(io, probes, "summary", options),
   };
   const secrets: Record<string, string> = {};
+  const sharedAiKey = await askYesNo(io, "Use one shared API key for transcription, vision, and summary?", options);
+  if (sharedAiKey) secrets.aiApiKey = await askSecretRequired(io, "Shared AI API key (stored in environment only)", options);
+  else {
+    secrets.transcriptionApiKey = await askSecretRequired(io, "Transcription API key (stored in environment only)", options);
+    secrets.visionApiKey = await askSecretRequired(io, "Vision API key (stored in environment only)", options);
+    secrets.summaryApiKey = await askSecretRequired(io, "Summary API key (stored in environment only)", options);
+  }
 
   const baiduEnabled = await askYesNo(io, "Enable Baidu OAuth connector?", options);
   if (baiduEnabled) {
@@ -113,13 +120,8 @@ export async function runSetup(
   }
   const x = xEnabled ? { enabled: true, authMode: "oauth2-pkce-user" as const } : { enabled: false };
 
-  const bilibiliEnabled = await askYesNo(io, "Enable Bilibili authenticated mode?", options);
-  if (bilibiliEnabled) {
-    secrets.bilibiliCookie = await askSecretRequired(io, "Bilibili cookie (stored in environment only)", options);
-  }
-  const bilibili = bilibiliEnabled
-    ? { enabled: true, authMode: "cookie" as const }
-    : { enabled: false };
+  const bilibiliEnabled = await askYesNo(io, "Enable public Bilibili connector?", options);
+  const bilibili = { enabled: bilibiliEnabled };
 
   const obsidianEnabled = await askYesNo(io, "Enable Obsidian publishing?", options);
   const obsidian = obsidianEnabled

@@ -165,6 +165,18 @@ describe("AI providers", () => {
     expect(JSON.stringify(final)).not.toMatch(/segment-\d|s{100}/);
   });
 
+  it("uses opaque frame evidence IDs externally and resolves them back to local paths", async () => {
+    const privatePath = "C:\\Users\\alice\\.mscs-cache\\job-secret\\frame-7.jpg";
+    const frameEvidence = ev({ framePath: "frame-0001" });
+    const create = vi.fn().mockResolvedValue({ output_text: JSON.stringify(grounded(frameEvidence)) });
+    const result = await createSummaryProvider({ client: { responses: { create } }, model: "m" }).summarize({ source, transcript: [], frames: [{ timestampMs: 7, path: privatePath, score: 1, ocrText: "slide", reason: ["chapter"] }], signal: new AbortController().signal });
+    const serializedRequests = JSON.stringify(create.mock.calls);
+    expect(serializedRequests).not.toContain(privatePath);
+    expect(serializedRequests).not.toMatch(/C:\\\\|Users\\\\alice|job-secret|[A-Za-z]:\\\\/);
+    expect(serializedRequests).toContain("frame-0001");
+    expect(result.abstractEvidence).toEqual([{ framePath: privatePath }]);
+  });
+
   it("normalizes aborts that happen during backoff", async () => {
     const controller = new AbortController();
     const sleep = vi.fn(async () => { controller.abort(); });
@@ -187,11 +199,11 @@ describe("AI providers", () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it("rejects an over-budget frame path instead of truncating its evidence identity", async () => {
-    const create = vi.fn();
+  it("does not spend provider input budget on long private frame paths", async () => {
+    const create = vi.fn().mockResolvedValue({ output_text: JSON.stringify(grounded(ev({ framePath: "frame-0001" }))) });
     const provider = createSummaryProvider({ client: { responses: { create } }, model: "m", maxInputChars: 500 });
-    await expect(provider.summarize({ source, transcript: [], sourceText: undefined, frames: [{ timestampMs: 1, path: `C:/${"p".repeat(800)}.jpg`, score: 1, ocrText: "x", reason: ["x"] }], signal: new AbortController().signal })).rejects.toMatchObject({ code: "AI_EVIDENCE_PATH_TOO_LONG", retryable: false });
-    expect(create).not.toHaveBeenCalled();
+    await expect(provider.summarize({ source, transcript: [], sourceText: undefined, frames: [{ timestampMs: 1, path: `C:/${"p".repeat(800)}.jpg`, score: 1, ocrText: "x", reason: ["x"] }], signal: new AbortController().signal })).resolves.toBeDefined();
+    expect(JSON.stringify(create.mock.calls)).not.toContain("p".repeat(100));
   });
 
   it("normalizes SDK wrapped cancellation errors", async () => {

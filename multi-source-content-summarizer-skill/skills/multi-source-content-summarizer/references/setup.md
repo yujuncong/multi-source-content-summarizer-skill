@@ -12,7 +12,7 @@ Doctor parses the provider's `/models` response and fails a capability when its 
 
 For OpenAI, create a project and key only through the [OpenAI API key page](https://platform.openai.com/api-keys) and follow the [official API quickstart](https://platform.openai.com/docs/quickstart). Requests use HTTPS with an `Authorization: Bearer` header. Restrict the key to the project and endpoints required by the selected capabilities. For an OpenAI-compatible provider, use that provider's official console and documentation and verify its TLS base URL; compatibility must not be assumed from an unaffiliated proxy.
 
-Different capabilities may use different providers and credentials. Set `TRANSCRIPTION_API_KEY`, `VISION_API_KEY`, and `SUMMARY_API_KEY` independently. `AI_API_KEY` (or the legacy `OPENAI_API_KEY`) is only a common fallback for capabilities without a dedicated key.
+Setup securely collects the required AI credentials after model selection. Choose the explicit shared AI key option to write only `AI_API_KEY`, or choose independent credentials to write `TRANSCRIPTION_API_KEY`, `VISION_API_KEY`, and `SUMMARY_API_KEY`. Existing managed keys remain unchanged on a rerun unless the matching prompt supplies a replacement. `OPENAI_API_KEY` remains a legacy runtime fallback but is not written by setup. Setup remains explicitly unverified until `mscs doctor` succeeds; do not start a worker or process sources before that check.
 
 ## Baidu OAuth 2.0
 
@@ -25,6 +25,8 @@ Doctor sends that exact `BAIDU_ACCESS_TOKEN` as Baidu's documented `access_token
 Apply and create an app in the [X Developer Portal](https://developer.x.com/en/portal/dashboard). Version 1 supports only an OAuth 2.0 Authorization Code with PKCE user-context access token with `tweet.read` and `users.read`; follow the [official OAuth 2.0 Authorization Code with PKCE guide](https://docs.x.com/fundamentals/authentication/oauth-2-0/authorization-code). The [X API v2 authentication mapping](https://docs.x.com/fundamentals/authentication/guides/v2-authentication-mapping) identifies the scopes accepted by each endpoint. App-only authentication is not accepted by this version; it may be added as an explicit future mode rather than silently sharing the user-token field.
 
 Do not request write, direct-message, offline, or account-management permissions for read-only ingestion. Doctor performs `GET https://api.x.com/2/users/me` with the selected user-context token and never posts, follows, likes, or deletes content.
+
+X thread summaries contain only posts whose author ID matches the root author. Third-party conversation replies are excluded. The connector preserves at most 100 referenced media records as untrusted metadata-only context; version 1 does not download or visually analyze X media.
 
 ## Feishu
 
@@ -54,9 +56,13 @@ Binary health checks execute each program directly with its version flag and she
 
 For an authorized local audio/video source, use MCP source kind `local` with an absolute file path. The connector accepts only supported real regular files, rejects relative paths, symlinks, junctions, and unsupported extensions, and copies the input into the private job cache. The original file remains untouched. The raw local path is stored only as the private durable acquisition locator and is omitted from public job status and logs.
 
-## Bilibili authenticated mode
+## Public Bilibili mode
 
-Leave authenticated mode disabled unless an authorized account and workflow require it. Setup may accept an existing session secret through the secret input channel, but this guide does not describe extracting cookies, defeating challenges, or accessing restricted content. Prefer public endpoints and comply with the [Bilibili user agreement](https://www.bilibili.com/blackboard/protocal/licence.html).
+Version 1 supports only public Bilibili content and does not support authenticated Bilibili sessions, cookie files, or browser-cookie collection. Setup enables the public connector independently and never asks for a Bilibili credential. Platform VTT/SRT subtitles are preferred and parsed directly; when none exist, media acquisition occurs only for content the user is authorized to process and the platform permits. No login, paid, DRM, CAPTCHA, or access-control bypass is attempted. Follow the [Bilibili user agreement](https://www.bilibili.com/blackboard/protocal/licence.html).
+
+## Baidu text and document notes
+
+Accessible `.md` and `.txt` notes are read with a byte limit. Accessible PDF and DOCX primary files or sidecars are extracted locally and treated as untrusted source text with `original` or `exported` provenance. PDF extraction limits file size, page count, and output text; DOCX preflight rejects encrypted or malformed ZIP structures and limits input size, entry count, declared uncompressed bytes, and output text. These document artifacts never enter FFmpeg. Private Netdisk paths and file IDs remain internal; Obsidian citations use the stable official Baidu Netdisk web reference.
 
 ## Runtime bootstrap security
 

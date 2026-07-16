@@ -55,7 +55,7 @@ describe("CLI entrypoints", () => {
       "openai", "no", "transcribe-model",
       "openai", "no", "vision-model",
       "openai", "no", "summary-model",
-      "no", "yes", secret, "no", "no", "no",
+      "yes", secret, "no", "no", "no", "no", "no",
     ]);
     const capture = captureIo();
     try {
@@ -73,6 +73,7 @@ describe("CLI entrypoints", () => {
       expect(readFileSync(path.join(directory, "mscs.config.yaml"), "utf8")).not.toContain(secret);
       expect(readFileSync(path.join(directory, ".env"), "utf8")).toContain(secret);
       expect([...capture.output, ...capture.errors].join("\n")).not.toContain(secret);
+      expect(capture.output.join("\n")).toMatch(/unverified.*doctor.*before processing/i);
       expect(readFileSync(new URL("../../.gitignore", import.meta.url), "utf8")).toMatch(/^\.env$/m);
     } finally {
       rmSync(directory, { recursive: true, force: true });
@@ -87,7 +88,7 @@ describe("CLI entrypoints", () => {
       "openai", "no", "transcribe-model",
       "openai", "no", "vision-model",
       "openai", "no", "summary-model",
-      "no", "yes", "new-secret", "no", "no", "no",
+      "yes", "shared-ai", "no", "yes", "new-secret", "no", "no", "no",
     ]);
     try {
       await expect(runCli(["setup"], captureIo().io, {
@@ -127,7 +128,7 @@ describe("CLI entrypoints", () => {
       "openai", "no", "transcribe-model",
       "openai", "no", "vision-model",
       "openai", "no", "summary-model",
-      "no", "yes", `secret-${index}`, "no", "no", "no",
+      "yes", `secret-${index}`, "no", "no", "no", "no", "no",
     ]);
     try {
       for (let index = 0; index < 6; index++) {
@@ -153,14 +154,14 @@ describe("CLI entrypoints", () => {
     }
   });
 
-  it("preserves an existing zero-byte env file when setup has no secrets", async () => {
+  it("writes the mandatory shared AI key into an existing zero-byte env file", async () => {
     const directory = mkdtempSync(path.join(tmpdir(), "mscs-cli-empty-env-"));
     writeFileSync(path.join(directory, ".env"), "", "utf8");
     const prompt = new ScriptedPromptIo([
       "openai", "no", "transcribe-model",
       "openai", "no", "vision-model",
       "openai", "no", "summary-model",
-      "no", "no", "no", "no", "no",
+      "yes", "shared-ai", "no", "no", "no", "no", "no",
     ]);
     try {
       await runCli(["setup"], captureIo().io, {
@@ -171,7 +172,7 @@ describe("CLI entrypoints", () => {
           async probeModel() { return { ok: true }; },
         },
       });
-      expect(readFileSync(path.join(directory, ".env"))).toHaveLength(0);
+      expect(readFileSync(path.join(directory, ".env"), "utf8")).toContain("AI_API_KEY=\"shared-ai\"");
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
