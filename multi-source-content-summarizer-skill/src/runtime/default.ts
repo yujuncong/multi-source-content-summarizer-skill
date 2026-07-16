@@ -105,6 +105,7 @@ function pipeline(config: AppConfig, repository: JobRepository, sourceConnectors
       if (!acquired.files.length) return { frames: [] as FrameEvidence[], files: [] };
       if (request.screenshots.policy === "none" || request.screenshots.maxCount === 0) return { frames: [] as FrameEvidence[], files: [] };
       const frameDir = path.join(targetDir, ".mscs-transcribe-ready", "frames"); const names = await readdir(frameDir); const candidates = names.map((name) => { const match = /^(\d+)-\d+\.jpg$/i.exec(name); return match ? { path: path.join(frameDir, name), timestampMs: Number(match[1]) } : undefined; }).filter((item): item is { path: string; timestampMs: number } => item !== undefined).sort((a, b) => a.timestampMs - b.timestampMs).slice(0, request.screenshots.maxCount);
+      if (!candidates.length) return { frames: [] as FrameEvidence[], files: [] };
       const provider = dependencies.visionProvider ?? createVisionProvider(vision() as unknown as Parameters<typeof createVisionProvider>[0]); return analyzeFramesWithProvider(candidates, targetDir, provider, signal);
     },
     async summarize({ source, request, acquired, transcript, frames, signal }) { const provider = dependencies.summaryProvider ?? createSummaryProvider(summary()); return provider.summarize({ source, transcript, frames, ...(acquired.text ? { sourceText: acquired.text } : {}), instructions: request.summaryInstructions, signal }); },
