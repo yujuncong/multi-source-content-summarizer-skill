@@ -69,7 +69,7 @@ describe("runSetup", () => {
       "yes", "x-read-token",
       "yes", "bili-cookie",
       "yes", "C:/notes/vault",
-      "yes", "feishu-app", "feishu-secret",
+      "yes", "app-bot", "feishu-app", "feishu-secret", "chat_id", "oc_chat",
     ]);
 
     const result = await runSetup(io, fakeProbes());
@@ -79,6 +79,7 @@ describe("runSetup", () => {
     expect(io.questions.join("\n")).toMatch(/X OAuth 2\.0 PKCE user access token.*environment/i);
     expect(result.connectors.x).toEqual({ enabled: true, authMode: "oauth2-pkce-user" });
     expect(result.connectors.baidu).toEqual({ enabled: true, authMode: "oauth2-access-token" });
+    expect(result.connectors.feishu).toEqual({ enabled: true, authMode: "app-bot", appId: "feishu-app", targetType: "chat_id", targetId: "oc_chat", schedule: "0 10 * * *", timezone: "Asia/Shanghai" });
     expect(result.secrets.baiduAccessToken).toBe("baidu-access-token");
     expect(JSON.stringify(result)).not.toMatch(/baidu-access-token|x-read-token|bili-cookie|feishu-secret/);
   });

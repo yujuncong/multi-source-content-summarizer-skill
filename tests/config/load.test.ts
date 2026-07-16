@@ -76,6 +76,11 @@ describe("parseConfig", () => {
     expect(config.secrets.aiApiKeys).toEqual({ transcription: "t-secret", vision: "v-secret", summary: "s-secret" });
     expect(JSON.stringify(config)).not.toMatch(/t-secret|v-secret|s-secret/);
   });
+
+  it("loads Feishu target/schedule without serializing the app secret", () => {
+    const config = parseConfig({ ...validConfig, connectors: { feishu: { enabled: true, authMode: "app-bot", appId: "cli_a", targetType: "chat_id", targetId: "oc_a", schedule: "0 10 * * *", timezone: "Asia/Shanghai" } } }, { FEISHU_APP_SECRET: "feishu-secret" });
+    expect(config.connectors?.feishu).toMatchObject({ targetId: "oc_a", schedule: "0 10 * * *", timezone: "Asia/Shanghai" }); expect(config.secrets.feishuAppSecret).toBe("feishu-secret"); expect(JSON.stringify(config)).not.toContain("feishu-secret");
+  });
 });
 
 describe("loadConfig", () => {

@@ -1,0 +1,45 @@
+import { describe, expect, it, vi } from "vitest";
+import { FeishuBotDelivery, LarkCliDelivery, RepositoryDigestStepStore } from "../../src/notifications/feishu.js";
+import { openDatabase } from "../../src/db/database.js";
+import { JobRepository } from "../../src/jobs/repository.js";
+
+function json(body: unknown, status = 200, headers?: Record<string, string>) { return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } }); }
+
+describe("Feishu bot delivery", () => {
+  it("persists upload/text/file steps so a crash retry never repeats successful remote effects", async () => {
+    const calls: string[] = []; const uuids: string[] = []; let crash = true; const saved = new Map<string, string>();
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input); calls.push(url);
+      if (url.endsWith("/auth/v3/tenant_access_token/internal")) return json({ code: 0, tenant_access_token: "tenant-secret", expire: 7200 });
+      if (url.endsWith("/im/v1/files")) return json({ code: 0, data: { file_key: "file-1" } });
+      const body = JSON.parse(String(init?.body)) as { msg_type: string; uuid: string }; uuids.push(body.uuid);
+      if (body.msg_type === "text") return json({ code: 0, data: { message_id: "message-text" } });
+      if (crash) { crash = false; throw new Error("simulated transport crash"); }
+      return json({ code: 0, data: { message_id: "message-file" } });
+    });
+    const steps = { get: (name: string) => saved.get(name), put: (name: string, value: string) => { saved.set(name, value); } };
+    const delivery = new FeishuBotDelivery({ appId: "app", appSecret: "secret", target: { type: "chat_id", id: "chat" }, fetcher, steps, timeoutMs: 1000 });
+    const input = { digestKey: `feishu:${"chat".repeat(30)}:2026-07-15`, markdown: "summary", attachmentPath: "C:\\private\\digest.md", attachment: new Uint8Array([1, 2]), signal: new AbortController().signal };
+    await expect(delivery.deliver(input)).rejects.toThrow(/transport/i); await expect(delivery.deliver(input)).resolves.toEqual({ messageId: "message-text", fileMessageId: "message-file", fileKey: "file-1" });
+    expect(calls.filter((url) => url.endsWith("/im/v1/files"))).toHaveLength(1); expect(fetcher.mock.calls.filter(([, init]) => String(init?.body).includes('"msg_type":"text"'))).toHaveLength(1);
+    expect(uuids.every((uuid) => uuid.length <= 50)).toBe(true);
+  });
+
+  it("validates HTTP and business codes, honors Retry-After and never leaks secrets", async () => {
+    const fetcher = vi.fn(async () => new Response("busy", { status: 429, headers: { "retry-after": "7" } }));
+    const delivery = new FeishuBotDelivery({ appId: "app", appSecret: "super-secret", target: { type: "open_id", id: "ou_x" }, fetcher, steps: { get: () => undefined, put: () => undefined }, timeoutMs: 1000 });
+    await expect(delivery.deliver({ digestKey: "k", markdown: "x", attachmentPath: "C:\\private\\digest.md", attachment: new Uint8Array([1]), signal: new AbortController().signal })).rejects.toMatchObject({ code: "FEISHU_RATE_LIMIT", retryable: true, retryAfterMs: 7000 });
+  });
+
+  it("uses literal shell-free lark-cli user-mode arguments with timeout and idempotency key", async () => {
+    const run = vi.fn(async () => ({ code: 0, stdout: JSON.stringify({ message_id: "m-user" }), stderr: "" }));
+    const delivery = new LarkCliDelivery({ target: { type: "chat_id", id: "chat;not-shell" }, runner: { run }, timeoutMs: 2_000 });
+    await expect(delivery.deliver({ digestKey: "feishu:chat:2026-07-15", markdown: "body", attachmentPath: "C:\\private\\digest.md", attachment: new Uint8Array([1]), signal: new AbortController().signal })).resolves.toMatchObject({ messageId: "m-user" });
+    expect(run).toHaveBeenCalledTimes(2); const [command, args, options] = run.mock.calls[0]!; expect(command).toBe("lark-cli"); expect(args).toContain("--as"); expect(args).toContain("user"); expect(args).toContain("feishu:chat:2026-07-15:text"); expect(args).toContain("chat;not-shell"); expect(options).toMatchObject({ timeoutMs: 2_000 });
+  });
+
+  it("stores delivery step receipts durably in the claimed digest row", () => {
+    const database = openDatabase(":memory:"); const repository = new JobRepository(database); const claim = repository.claimDigest({ digestKey: "feishu:chat:2026-07-15", target: "chat", date: "2026-07-15", now: new Date("2026-07-16T02:00:00Z") });
+    const store = new RepositoryDigestStepStore(repository, "feishu:chat:2026-07-15", claim.token!); store.put("upload", "file-1"); expect(store.get("upload")).toBe("file-1"); database.close();
+  });
+});

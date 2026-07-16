@@ -31,7 +31,7 @@ export interface SetupResult {
     x: { enabled: boolean; authMode?: "oauth2-pkce-user" };
     bilibili: { enabled: boolean; authMode?: "cookie" };
     obsidian: { enabled: boolean; vaultPath?: string };
-    feishu: { enabled: boolean; appId?: string; authMode?: "app-bot" };
+    feishu: { enabled: boolean; appId?: string; authMode?: "app-bot" | "lark-cli-user"; targetType?: "chat_id" | "open_id"; targetId?: string; schedule?: "0 10 * * *"; timezone?: "Asia/Shanghai" };
   };
   readonly secrets: Readonly<Record<string, string>>;
 }
@@ -127,16 +127,16 @@ export async function runSetup(
     : { enabled: false };
 
   const feishuEnabled = await askYesNo(io, "Enable Feishu app-bot publishing?", options);
-  const feishu = feishuEnabled
-    ? {
-        enabled: true,
-        appId: await askRequired(io, "Feishu app ID", options),
-        authMode: "app-bot" as const,
-      }
-    : { enabled: false };
+  const feishuMode = feishuEnabled ? await askRequired(io, "Feishu delivery mode (app-bot or lark-cli-user)", options) : undefined;
+  if (feishuMode !== undefined && feishuMode !== "app-bot" && feishuMode !== "lark-cli-user") throw new Error("Unsupported Feishu delivery mode");
+  const appId = feishuMode === "app-bot" ? await askRequired(io, "Feishu app ID", options) : undefined;
   if (feishuEnabled) {
-    secrets.feishuAppSecret = await askSecretRequired(io, "Feishu app secret (stored in environment only)", options);
+    if (feishuMode === "app-bot") secrets.feishuAppSecret = await askSecretRequired(io, "Feishu app secret (stored in environment only)", options);
   }
+  const targetType = feishuEnabled ? await askRequired(io, "Feishu receive ID type (chat_id or open_id)", options) : undefined;
+  if (targetType !== undefined && targetType !== "chat_id" && targetType !== "open_id") throw new Error("Unsupported Feishu target type");
+  const targetId = feishuEnabled ? await askRequired(io, "Feishu chat_id or open_id target", options) : undefined;
+  const feishu = feishuEnabled ? { enabled: true, authMode: feishuMode as "app-bot" | "lark-cli-user", ...(appId ? { appId } : {}), targetType: targetType as "chat_id" | "open_id", targetId, schedule: "0 10 * * *" as const, timezone: "Asia/Shanghai" as const } : { enabled: false };
 
   const result = { models, connectors: { baidu, x, bilibili, obsidian, feishu } } as SetupResult;
   Object.defineProperty(result, "secrets", {

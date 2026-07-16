@@ -45,12 +45,20 @@ export const appConfigSchema = z
       })
       .strict(),
     ai: aiConfigSchema.optional(),
+    connectors: z.object({
+      baidu: z.object({ enabled: z.boolean(), authMode: z.literal("oauth2-access-token").optional() }).strict().optional(),
+      x: z.object({ enabled: z.boolean(), authMode: z.literal("oauth2-pkce-user").optional() }).strict().optional(),
+      bilibili: z.object({ enabled: z.boolean(), authMode: z.literal("cookie").optional() }).strict().optional(),
+      obsidian: z.object({ enabled: z.boolean(), vaultPath: z.string().trim().min(1).optional() }).strict().optional(),
+      feishu: z.object({ enabled: z.boolean(), authMode: z.enum(["app-bot", "lark-cli-user"]).optional(), appId: z.string().trim().min(1).optional(), targetType: z.enum(["chat_id", "open_id"]).optional(), targetId: z.string().trim().min(1).optional(), schedule: z.literal("0 10 * * *").optional(), timezone: z.literal("Asia/Shanghai").optional() }).strict().optional(),
+    }).strict().optional(),
   })
   .strict();
 
 export interface AppSecrets {
   aiApiKey?: string;
   aiApiKeys: Readonly<Partial<Record<"transcription" | "vision" | "summary", string>>>;
+  feishuAppSecret?: string;
 }
 
 export type AppConfig = Omit<z.infer<typeof appConfigSchema>, "ai"> & {

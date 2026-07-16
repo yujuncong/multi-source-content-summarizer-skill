@@ -28,6 +28,7 @@ describe("CLI entrypoints", () => {
       mscs: "./dist/cli.js",
       "mscs-mcp": "./dist/bin/mcp.js",
       "mscs-worker": "./dist/bin/worker.js",
+      "mscs-digest": "./dist/bin/digest.js",
     });
   });
 

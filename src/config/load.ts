@@ -42,6 +42,7 @@ function readSecrets(environment: Environment): Readonly<AppSecrets> {
       ...(environment.VISION_API_KEY || aiApiKey ? { vision: environment.VISION_API_KEY || aiApiKey } : {}),
       ...(environment.SUMMARY_API_KEY || aiApiKey ? { summary: environment.SUMMARY_API_KEY || aiApiKey } : {}),
     }),
+    ...(environment.FEISHU_APP_SECRET ? { feishuAppSecret: environment.FEISHU_APP_SECRET } : {}),
   });
 }
 
