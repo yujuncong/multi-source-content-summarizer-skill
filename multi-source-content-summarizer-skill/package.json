@@ -9,7 +9,8 @@
   "bin": {
     "mscs": "./dist/cli.js",
     "mscs-mcp": "./dist/bin/mcp.js",
-    "mscs-worker": "./dist/bin/worker.js"
+    "mscs-worker": "./dist/bin/worker.js",
+    "mscs-digest": "./dist/bin/digest.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -18,7 +19,7 @@
     "doctor": "tsx src/cli.ts doctor",
     "mcp": "tsx src/bin/mcp.ts",
     "worker": "tsx src/bin/worker.ts",
-    "digest": "tsx src/cli.ts digest"
+    "digest": "tsx src/bin/digest.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",

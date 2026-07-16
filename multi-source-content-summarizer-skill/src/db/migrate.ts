@@ -23,6 +23,7 @@ function migrateUnsafe(database: Database.Database): void {
       failed_at TEXT,
       expires_at TEXT,
       publishing_verified INTEGER NOT NULL DEFAULT 0,
+      completed_at TEXT,
       worker_token TEXT,
       worker_id TEXT,
       lease_until TEXT,
@@ -57,11 +58,43 @@ function migrateUnsafe(database: Database.Database): void {
 
     CREATE TABLE IF NOT EXISTS digests (
       id TEXT PRIMARY KEY,
+      digest_key TEXT NOT NULL UNIQUE,
+      target TEXT NOT NULL,
       digest_date TEXT NOT NULL,
-      sent_at TEXT NOT NULL
+      status TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      lease_token TEXT,
+      lease_until TEXT,
+      next_attempt_at TEXT,
+      steps_json TEXT NOT NULL DEFAULT '{}',
+      receipt_json TEXT,
+      error_json TEXT,
+      attachment_path TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      sent_at TEXT
     );
-    CREATE UNIQUE INDEX IF NOT EXISTS digests_digest_date_unique ON digests(digest_date);
   `);
+
+  const digestColumns = new Set(
+    (database.prepare("PRAGMA table_info(digests)").all() as Array<{ name: string }>).map((row) => row.name),
+  );
+  if (!digestColumns.has("digest_key")) {
+    database.exec(`
+      ALTER TABLE digests RENAME TO digests_legacy;
+      CREATE TABLE digests (
+        id TEXT PRIMARY KEY, digest_key TEXT NOT NULL UNIQUE, target TEXT NOT NULL, digest_date TEXT NOT NULL,
+        status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, lease_token TEXT, lease_until TEXT,
+        next_attempt_at TEXT, steps_json TEXT NOT NULL DEFAULT '{}', receipt_json TEXT, error_json TEXT,
+        attachment_path TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, sent_at TEXT
+      );
+      INSERT INTO digests (id, digest_key, target, digest_date, status, receipt_json, created_at, updated_at, sent_at)
+        SELECT id, 'legacy:' || digest_date, 'legacy', digest_date, 'sent', '{}', sent_at, sent_at, sent_at FROM digests_legacy;
+      DROP TABLE digests_legacy;
+      CREATE UNIQUE INDEX digests_target_date_unique ON digests(target, digest_date);
+    `);
+  }
+  database.exec("CREATE UNIQUE INDEX IF NOT EXISTS digests_target_date_unique ON digests(target, digest_date)");
 
   const columns = new Set(
     (database.prepare("PRAGMA table_info(jobs)").all() as Array<{ name: string }>).map((row) => row.name),
@@ -72,6 +105,7 @@ function migrateUnsafe(database: Database.Database): void {
     failed_at: "TEXT",
     expires_at: "TEXT",
     publishing_verified: "INTEGER NOT NULL DEFAULT 0",
+    completed_at: "TEXT",
     worker_token: "TEXT",
     worker_id: "TEXT",
     lease_until: "TEXT",

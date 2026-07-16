@@ -193,6 +193,11 @@ describe("JobRepository", () => {
     expect(first.sentAt).toMatch(/Z$/);
   });
 
+  it("upgrades the legacy date-only digest table without losing sent receipts", () => {
+    const directory = mkdtempSync(join(tmpdir(), "mscs-legacy-digest-")); temporaryDirectories.push(directory); const dbPath = join(directory, "jobs.sqlite"); const legacy = new Database(dbPath); legacy.exec("CREATE TABLE digests (id TEXT PRIMARY KEY, digest_date TEXT NOT NULL, sent_at TEXT NOT NULL); CREATE UNIQUE INDEX digests_digest_date_unique ON digests(digest_date)"); legacy.prepare("INSERT INTO digests VALUES ('old', '2026-07-15', '2026-07-16T02:00:00.000Z')").run(); legacy.close();
+    const upgraded = openDatabase(dbPath); openDatabases.push(upgraded); expect(upgraded.prepare("SELECT digest_key, target, status, sent_at FROM digests").get()).toEqual({ digest_key: "legacy:2026-07-15", target: "legacy", status: "sent", sent_at: "2026-07-16T02:00:00.000Z" });
+  });
+
   it("transactionally resolves legacy duplicate artifact kinds before restoring uniqueness", () => {
     const { database, path, repository } = createRepository(); const job = repository.create(fixtureJob());
     database.exec("DROP INDEX artifacts_job_kind_unique");
