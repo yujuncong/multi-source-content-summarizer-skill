@@ -6,3 +6,10 @@ dist/
 .npm-cache/
 coverage/
 *.log
+.mscs-cache/
+.mscs-disabled-vault/
+mscs.config.yaml
+mscs.config.yaml.bak-*
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

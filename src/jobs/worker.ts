@@ -10,7 +10,7 @@ import { AppError } from "../domain/errors.js";
 import type { JobRecord, JobRepository, OwnedArtifactInput } from "./repository.js";
 
 const sourceSchema = z.object({
-  kind: z.enum(["baidu", "bilibili", "x", "web"]), contentId: z.string().min(1).max(4_096), title: z.string().min(1).max(16_384),
+  kind: z.enum(["baidu", "bilibili", "x", "web", "local"]), contentId: z.string().min(1).max(4_096), title: z.string().min(1).max(16_384),
   author: z.string().max(4_096).optional(), canonicalUrl: z.string().url().max(8_192).optional(), publishedAt: z.string().max(128).optional(),
   canProcess: z.boolean(), reason: z.string().max(8_192).optional(), media: z.enum(["video", "audio", "text", "mixed"]),
   version: z.object({ hash: z.string().max(512).optional(), etag: z.string().max(512).optional(), modifiedAt: z.string().max(128).optional(), sizeBytes: z.number().int().nonnegative().optional(), id: z.string().max(512).optional() }).strict().optional(),
@@ -24,7 +24,7 @@ const summarySchema = z.object({ abstract: z.string().max(5_000_000), abstractEv
 const receiptSchema = z.object({ sourceNote: z.string().min(1).max(32_768), cards: z.array(z.string().min(1).max(32_768)).max(10_000), retainedAttachments: z.array(z.string().min(1).max(32_768)).max(10_000), verified: z.boolean() }).strict();
 
 export interface WorkerPipeline {
-  acquire(input: { source: SourceDescriptor; targetDir: string; signal: AbortSignal }): Promise<AcquiredSource>;
+  acquire(input: { source: SourceDescriptor; sourceLocator: string; targetDir: string; signal: AbortSignal }): Promise<AcquiredSource>;
   transcribe(input: { acquired: AcquiredSource; targetDir: string; signal: AbortSignal }): Promise<{ transcript: TranscriptSegment[]; files: string[] }>;
   analyze(input: { acquired: AcquiredSource; targetDir: string; signal: AbortSignal }): Promise<{ frames: FrameEvidence[]; files: string[] }>;
   summarize(input: { source: SourceDescriptor; request: JobRecord["request"]; acquired: AcquiredSource; transcript: TranscriptSegment[]; frames: FrameEvidence[]; signal: AbortSignal }): Promise<SummaryResult>;
@@ -105,7 +105,7 @@ export class JobWorker {
     let acquired = await this.loadCheckpoint(id, jobDir, "acquired", acquiredSchema, signal);
     if (ranks[state] >= 2 && !acquired) { state = repository.rewindOwned(id, claimToken, "acquiring").state; }
     if (state === "acquiring") {
-      if (!acquired) { repository.assertOwnership(id, claimToken); acquired = adapterValue(acquiredSchema, await this.options.pipeline.acquire({ source: adapterValue(sourceSchema, claimed.source), targetDir: jobDir, signal })); repository.assertOwnership(id, claimToken); if (acquired.descriptor.kind !== claimed.source.kind || acquired.descriptor.contentId !== claimed.source.contentId || JSON.stringify(acquired.descriptor.version) !== JSON.stringify(claimed.source.version)) throw new AppError({ code: "SOURCE_VERSION_CHANGED", retryable: false, publicMessage: "Source content changed after inspection; create a new job for the new version" }); }
+      if (!acquired) { repository.assertOwnership(id, claimToken); acquired = adapterValue(acquiredSchema, await this.options.pipeline.acquire({ source: adapterValue(sourceSchema, claimed.source), sourceLocator: claimed.sourceLocator, targetDir: jobDir, signal })); repository.assertOwnership(id, claimToken); if (acquired.descriptor.kind !== claimed.source.kind || acquired.descriptor.contentId !== claimed.source.contentId || JSON.stringify(acquired.descriptor.version) !== JSON.stringify(claimed.source.version)) throw new AppError({ code: "SOURCE_VERSION_CHANGED", retryable: false, publicMessage: "Source content changed after inspection; create a new job for the new version" }); }
       this.abort(signal); state = (await this.commitCheckpoint(id, claimToken, jobDir, "acquired", "acquiring", "transcribing", acquired, acquired.files, signal)).state;
     }
     if (!acquired) throw new AppError({ code: "CHECKPOINT_MISSING", retryable: false, publicMessage: "Acquisition checkpoint is missing" });

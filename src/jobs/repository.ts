@@ -8,6 +8,7 @@ import { assertTransition } from "./state-machine.js";
 
 export interface CreateJobInput {
   sourceKey: string;
+  sourceLocator?: string;
   source: SourceDescriptor;
   request?: JobRequest;
   sourceVersion?: string;
@@ -17,6 +18,7 @@ export interface CreateJobInput {
 export interface JobRecord {
   id: string;
   sourceKey: string;
+  sourceLocator: string;
   source: SourceDescriptor;
   request: JobRequest;
   sourceVersion: string;
@@ -93,6 +95,7 @@ interface DigestRow {
 interface JobRow {
   id: string;
   source_key: string;
+  source_locator: string;
   source_json: string;
   request_json: string;
   source_version: string;
@@ -121,6 +124,7 @@ function toJob(row: JobRow): JobRecord {
   return {
     id: row.id,
     sourceKey: row.source_key,
+    sourceLocator: row.source_locator,
     source: JSON.parse(row.source_json) as SourceDescriptor,
     request: JSON.parse(row.request_json) as JobRequest,
     sourceVersion: row.source_version,
@@ -215,10 +219,10 @@ export class JobRepository {
       this.database
         .prepare(
           `INSERT OR IGNORE INTO jobs
-            (id, source_key, source_json, request_json, source_version, version_hash, state, checkpoint_state, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'queued', 'queued', ?, ?)`,
+            (id, source_key, source_locator, source_json, request_json, source_version, version_hash, state, checkpoint_state, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', ?, ?)`,
         )
-        .run(id, input.sourceKey, JSON.stringify(source), JSON.stringify(request), input.sourceVersion ?? "legacy", input.versionHash ?? input.sourceKey, now, now);
+        .run(id, input.sourceKey, input.sourceLocator ?? source.canonicalUrl ?? source.contentId, JSON.stringify(source), JSON.stringify(request), input.sourceVersion ?? "legacy", input.versionHash ?? input.sourceKey, now, now);
       const job = this.database
         .prepare("SELECT * FROM jobs WHERE source_key = ?")
         .get(input.sourceKey) as JobRow;

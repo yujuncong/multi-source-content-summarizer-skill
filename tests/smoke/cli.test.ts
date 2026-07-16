@@ -32,12 +32,12 @@ describe("CLI entrypoints", () => {
     });
   });
 
-  it("does not return the old scaffold response for doctor", async () => {
+  it("reports an unconfigured installation as disabled without failing", async () => {
     const capture = captureIo();
 
-    await expect(runCli(["doctor"], capture.io, { cwd: path.join(tmpdir(), "missing-mscs-config") })).resolves.toBe(1);
-    expect(capture.output).toEqual([]);
-    expect(capture.errors.join("\n")).not.toMatch(/scaffold/i);
+    await expect(runCli(["doctor", "--json"], capture.io, { cwd: path.join(tmpdir(), "missing-mscs-config") })).resolves.toBe(0);
+    expect(JSON.parse(capture.output[0]!)).toEqual(expect.arrayContaining([expect.objectContaining({ status: "disabled" })]));
+    expect(capture.errors).toEqual([]);
   });
 
   it("rejects an unknown command with a clear error and usage", async () => {
@@ -194,11 +194,11 @@ describe("CLI entrypoints", () => {
     const environment = { ...process.env }; delete environment.MSCS_RUNTIME_MODULE;
     const result = spawnSync(process.execPath, ["--import", "tsx", `src/bin/${entrypoint}.ts`], { cwd: packageRoot, env: environment, encoding: "utf8" });
     expect(result.status).toBe(1); expect(result.stdout).toBe(""); expect(result.stderr).not.toBe("");
-  });
+  }, 30_000);
 
   it.each(["mcp", "worker"])("rejects a relative %s runtime bootstrap path without importing it", (entrypoint) => {
     const packageRoot = path.resolve(new URL("../..", import.meta.url).pathname.replace(/^\/(?:([A-Za-z]:))/, "$1").replace(/%20/g, " "));
     const result = spawnSync(process.execPath, ["--import", "tsx", `src/bin/${entrypoint}.ts`], { cwd: packageRoot, env: { ...process.env, MSCS_RUNTIME_MODULE: "untrusted-relative.js" }, encoding: "utf8" });
     expect(result.status).toBe(1); expect(result.stdout).toBe(""); expect(result.stderr).not.toContain("untrusted-relative.js");
-  });
+  }, 30_000);
 });

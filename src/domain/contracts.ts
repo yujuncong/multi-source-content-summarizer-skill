@@ -1,6 +1,6 @@
 import type { AppError } from "./errors.js";
 
-export type SourceKind = "baidu" | "bilibili" | "x" | "web";
+export type SourceKind = "baidu" | "bilibili" | "x" | "web" | "local";
 export type JobState =
   | "queued"
   | "acquiring"

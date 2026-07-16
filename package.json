@@ -2,6 +2,7 @@
   "name": "multi-source-content-summarizer",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22.0.0"
@@ -15,6 +16,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",
+    "test:e2e": "vitest run tests/e2e",
+    "validate:skill": "node scripts/validate-skill.mjs",
     "setup": "tsx src/cli.ts setup",
     "doctor": "tsx src/cli.ts doctor",
     "mcp": "tsx src/bin/mcp.ts",

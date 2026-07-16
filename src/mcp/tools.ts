@@ -6,7 +6,7 @@ import type { JobState, SourceKind } from "../domain/contracts.js";
 import { AppError } from "../domain/errors.js";
 import type { JobService } from "../jobs/service.js";
 
-const sourceKind = z.enum(["baidu", "bilibili", "x", "web"]);
+const sourceKind = z.enum(["baidu", "bilibili", "x", "web", "local"]);
 const jobState = z.enum(["queued", "acquiring", "transcribing", "analyzing", "summarizing", "publishing", "completed", "failed", "cancelled"]);
 const identifier = z.string().uuid();
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine((value) => {

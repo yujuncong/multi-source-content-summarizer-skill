@@ -6,7 +6,7 @@ import { AppError } from "../domain/errors.js";
 import type { JobRecord, JobRepository } from "./repository.js";
 
 const descriptorSchema = z.object({
-  kind: z.enum(["baidu", "bilibili", "x", "web"]), contentId: z.string().min(1).max(4_096), title: z.string().min(1).max(16_384),
+  kind: z.enum(["baidu", "bilibili", "x", "web", "local"]), contentId: z.string().min(1).max(4_096), title: z.string().min(1).max(16_384),
   author: z.string().max(4_096).optional(), canonicalUrl: z.string().url().max(8_192).optional(), publishedAt: z.string().max(128).optional(),
   canProcess: z.boolean(), reason: z.string().max(8_192).optional(), media: z.enum(["video", "audio", "text", "mixed"]),
   version: z.object({ hash: z.string().max(512).optional(), etag: z.string().max(512).optional(), modifiedAt: z.string().max(128).optional(), sizeBytes: z.number().int().nonnegative().optional(), id: z.string().max(512).optional() }).strict().optional(),
@@ -44,7 +44,7 @@ export class JobService {
     if (!descriptor.canProcess) throw new AppError({ code: "SOURCE_CANNOT_PROCESS", retryable: false, publicMessage: descriptor.reason ?? "Source cannot be processed" });
     const sourceVersion = digest({ kind, contentId: descriptor.contentId, canonicalUrl: descriptor.canonicalUrl, publishedAt: descriptor.publishedAt, version: descriptor.version, sourceVersionHint: request.sourceVersionHint });
     const versionHash = `sha256:${digest({ sourceVersion, request })}`; const sourceKey = `${kind}:${descriptor.contentId}:${versionHash}`;
-    return this.publicJob(this.options.repository.finalizePending(pendingId, { sourceKey, source: descriptor, request, sourceVersion, versionHash }));
+    return this.publicJob(this.options.repository.finalizePending(pendingId, { sourceKey, source: descriptor, sourceLocator: source, request, sourceVersion, versionHash }));
   }
 
   get(id: string): PublicJob {

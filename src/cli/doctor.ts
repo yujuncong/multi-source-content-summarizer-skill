@@ -305,10 +305,13 @@ export async function runDoctor(
   for (const capability of ["transcription", "vision", "summary"] as const) {
     const selection = normalizeModel(config, capability);
     const capabilityKey = config.secrets?.[`${capability}ApiKey`] ?? config.secrets?.aiApiKey;
-    entries.push(safeEntry(`model:${capability}`, true, (signal) => probes.model(selection, capability, { bearerToken: capabilityKey }, signal), REMEDIATION.openai, timeoutMs));
+    entries.push(safeEntry(`model:${capability}`, Boolean(capabilityKey), (signal) => probes.model(selection, capability, { bearerToken: capabilityKey }, signal), REMEDIATION.openai, timeoutMs));
   }
   for (const binary of ["ffmpeg", "ffprobe", "yt-dlp", "tesseract"] as const) {
-    entries.push(safeEntry(`binary:${binary}`, true, (signal) => probes.binary(binary, ["--version"], { shell: false }, signal), REMEDIATION.binaries, timeoutMs));
+    const mediaEnabled = config.connectors?.baidu?.enabled === true || config.connectors?.bilibili?.enabled === true;
+    const enabled = ((binary === "ffmpeg" || binary === "ffprobe") && mediaEnabled) || (binary === "yt-dlp" && config.connectors?.bilibili?.enabled === true);
+    const versionArgs = binary === "ffmpeg" || binary === "ffprobe" ? ["-version"] : ["--version"];
+    entries.push(safeEntry(`binary:${binary}`, enabled, (signal) => probes.binary(binary, versionArgs, { shell: false }, signal), REMEDIATION.binaries, timeoutMs));
   }
   for (const service of ["baidu", "x"] as const) {
     const enabled = config.connectors?.[service]?.enabled === true;

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdtemp, realpath, rename, rmdir, unlink } from "node:fs/promises";
+import { lstat, mkdtemp, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
 import path from "node:path";
 
 import { AppError } from "../domain/errors.js";
@@ -106,7 +106,19 @@ export class CacheManager {
     } finally {
       await this.removeEmptyOwnedDirectory(quarantine, quarantineIdentity);
     }
+    await this.assertIdentity(lexicalRoot, rootIdentity, cacheRoot);
+    await this.assertIdentity(lexicalJob, jobIdentity, jobReal);
+    await this.removeEmptyDescendants(jobReal);
     return { deleted, deferredUntil: null };
+  }
+
+  private async removeEmptyDescendants(directory: string): Promise<void> {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const child = path.join(directory, entry.name); const stats = await lstat(child); const resolved = await realpath(child);
+      if (!stats.isDirectory() || stats.isSymbolicLink() || resolved !== child || !isStrictlyNested(resolved, directory)) continue;
+      const childIdentity = identity(stats); await this.removeEmptyDescendants(child); await this.removeEmptyOwnedDirectory(child, childIdentity);
+    }
   }
 
   private async assertIdentity(lexicalPath: string, expected: Identity, expectedReal: string): Promise<void> {

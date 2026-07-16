@@ -52,9 +52,11 @@ describe("real CLI process entry", () => {
 
     expect(setup.code, setup.stderr).toBe(0);
     expect(existsSync(path.join(directory, "mscs.config.yaml"))).toBe(true);
+    expect(readFileSync(path.join(directory, "mscs.config.yaml"), "utf8")).toContain("cacheRoot:");
+    expect(readFileSync(path.join(directory, "mscs.config.yaml"), "utf8")).toContain("obsidian:");
     expect(readFileSync(path.join(directory, ".env"), "utf8")).toBe("");
     const secret = "must-not-appear";
-    writeFileSync(path.join(directory, ".env"), `AI_API_KEY=${secret}\n`, "utf8");
+    writeFileSync(path.join(directory, ".env"), `X_USER_ACCESS_TOKEN=${secret}\n`, "utf8");
 
     const doctor = spawnSync(process.execPath, [tsxCli, cliEntry, "doctor", "--json"], {
       cwd: directory,
@@ -63,8 +65,13 @@ describe("real CLI process entry", () => {
       timeout: 30_000,
     });
 
-    expect(doctor.status).toBe(1);
+    expect(doctor.status).toBe(0);
     expect(() => JSON.parse(doctor.stdout)).not.toThrow();
+    expect(JSON.parse(doctor.stdout)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ capability: "api:baidu", status: "disabled" }),
+      expect.objectContaining({ capability: "api:x", status: "disabled" }),
+      expect.objectContaining({ capability: "api:feishu", status: "disabled" }),
+    ]));
     expect(doctor.stdout).not.toContain(secret);
     expect(doctor.stderr).toBe("");
   }, 40_000);

@@ -310,7 +310,8 @@ describe("runDoctor", () => {
       return { ok: true };
     };
 
-    const report = await runDoctor(configWithSecret("safe"), probes, { timeoutMs: 5 });
+    const base = configWithSecret("safe"); const config: DoctorConfig = { ...base, secrets: { ...base.secrets, aiApiKey: "model-key" } };
+    const report = await runDoctor(config, probes, { timeoutMs: 5 });
 
     expect(report.find((entry) => entry.capability === "model:vision")?.ok).toBe(false);
     expect(report.find((entry) => entry.capability === "model:summary")?.ok).toBe(true);

@@ -1,0 +1,31 @@
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { describe, expect, it } from "vitest";
+
+import { LocalFileConnector } from "../../src/sources/local/connector.js";
+
+describe("LocalFileConnector", () => {
+  it("inspects and copies an explicitly selected regular video into the private job directory", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "mscs-local-")); const source = path.join(root, "lesson.mp4"); const target = path.join(root, "job"); mkdirSync(target); writeFileSync(source, "video-bytes");
+    const connector = new LocalFileConnector(); const signal = new AbortController().signal;
+
+    const descriptor = await connector.inspect({ source, signal });
+    const acquired = await connector.acquire({ source, signal }, target);
+
+    expect(descriptor).toMatchObject({ kind: "local", title: "lesson.mp4", canProcess: true, media: "video", canonicalUrl: expect.stringMatching(/^https:\/\/local\.invalid\//) });
+    expect(acquired.descriptor).toEqual(descriptor); expect(acquired.files).toHaveLength(1); expect(readFileSync(acquired.files[0]!, "utf8")).toBe("video-bytes");
+  });
+
+  it("rejects relative paths, symlinks, unsupported extensions, and existing output targets", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "mscs-local-")); const real = path.join(root, "lesson.mp4"); const link = path.join(root, "linked.mp4"); const text = path.join(root, "note.exe"); const target = path.join(root, "job"); mkdirSync(target); writeFileSync(real, "video"); writeFileSync(text, "bad"); symlinkSync(real, link, "file"); const connector = new LocalFileConnector(); const signal = new AbortController().signal;
+
+    await expect(connector.inspect({ source: "relative.mp4", signal })).rejects.toMatchObject({ code: "LOCAL_PATH_UNSAFE" });
+    await expect(connector.inspect({ source: link, signal })).rejects.toMatchObject({ code: "LOCAL_PATH_UNSAFE" });
+    await expect(connector.inspect({ source: text, signal })).rejects.toMatchObject({ code: "LOCAL_MEDIA_UNSUPPORTED" });
+    writeFileSync(path.join(target, "local-source.mp4"), "owned");
+    await expect(connector.acquire({ source: real, signal }, target)).rejects.toMatchObject({ code: "LOCAL_TARGET_EXISTS" });
+    expect(existsSync(real)).toBe(true);
+  });
+});
