@@ -1,5 +1,7 @@
 # Setup and least-privilege protocol guide
 
+Install Node.js 22.13.0 or newer before running `npm ci`; this minimum matches the locked PDF extraction dependency.
+
 Run `mscs setup`, which writes non-secret settings to `mscs.config.yaml` and secrets to the gitignored `.env`, then run `mscs doctor` or `mscs doctor --json` before processing sources. Existing files are backed up before atomic replacement, unknown YAML settings and environment variables are preserved, and only the newest three backups per file are retained. `.env`, its temporary files, and `.env.bak-*` are gitignored. The live secret file and every retained secret backup are set to mode `0600`; on Windows, where POSIX mode bits are not fully representable, chmod is best-effort and access remains governed by the user's ACL. Enable only the connectors needed for the intended workflow. Disabled connectors do not require credentials and do not make the doctor fail as a whole.
 
 Secrets belong in environment variables or an operating-system secret store. Secret prompts suppress terminal echo on TTY input and do not echo piped non-TTY input; cancellation and timeout still apply. Do not put API keys, client secrets, access or refresh tokens, cookies, signed URLs, or authorization headers in YAML, Markdown, logs, command history, screenshots, or support reports. The examples below deliberately contain no credential values.
