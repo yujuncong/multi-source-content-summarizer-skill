@@ -50,7 +50,7 @@ export class DailyDigestService {
     let attachmentPath: string;
     try {
       const directory = path.join(this.options.cacheRoot, "digests"); await mkdir(directory, { recursive: true, mode: 0o700 }); attachmentPath = path.join(directory, `${date}-${claim.record.id}.md`); await writeFile(attachmentPath, preview.markdown, { encoding: "utf8", mode: 0o600 }); try { await chmod(attachmentPath, 0o600); } catch (error) { if (process.platform !== "win32") throw error; }
-      this.options.repository.setDigestAttachment(digestKey, claim.token, attachmentPath, this.now()); const attachment = await readFile(attachmentPath); const limit = Math.max(1000, this.options.messageLimit ?? 18_000); const markdown = preview.markdown.length <= limit ? preview.markdown : `${preview.markdown.slice(0, limit - 80)}\n\n> 正文已截断，完整内容见附件。\n`;
+      this.options.repository.setDigestAttachment(digestKey, claim.token, attachmentPath, this.now()); const attachment = await readFile(attachmentPath); const markdown = preview.markdown;
       const delivery = this.options.deliveryFactory?.({ digestKey, claimToken: claim.token }) ?? this.options.delivery!; const receipt = await delivery.deliver({ digestKey, markdown, attachmentPath, attachment, signal }); const cleaning = this.options.repository.beginDigestCleanup(digestKey, claim.token, receipt, this.now()); return this.cleanupOwned(cleaning, claim.token);
     } catch (error) {
       const appError = error instanceof AppError ? error : new AppError({ code: "FEISHU_DELIVERY_FAILED", retryable: true, publicMessage: "Feishu delivery failed", cause: error }); this.options.repository.failDigest(digestKey, claim.token, appError, this.now(), this.options.maxAttempts ?? 5); throw appError;

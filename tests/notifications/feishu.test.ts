@@ -38,6 +38,14 @@ describe("Feishu bot delivery", () => {
     await delivery.deliver({ digestKey: "feishu:chat:2026-07-15", markdown: "body", attachmentPath: "C:\\private\\digest.md", attachment: new Uint8Array([1]), signal: new AbortController().signal });
     expect(run).toHaveBeenCalledTimes(2); const [command, args, options] = run.mock.calls[0]!; expect(command).toBe("lark-cli"); expect(args.slice(0, 2)).toEqual(["im", "+messages-send"]); expect(args).toContain("--as"); expect(args).toContain("user"); expect(args).toContain("--chat-id"); expect(args).toContain("chat;not-shell"); expect(args).toContain("--markdown"); expect(options).toMatchObject({ timeoutMs: 2_000, cwd: "C:\\private" });
     expect(run.mock.calls[1]![1]).toContain("digest.md"); expect(run.mock.calls[1]![1]).not.toContain("C:\\private\\digest.md");
+    const keys = run.mock.calls.map(([, argv]) => argv[argv.indexOf("--idempotency-key") + 1] as string); expect(keys[0]).not.toBe(keys[1]); expect(keys.every((key) => key.length <= 50)).toBe(true);
+  });
+
+  it("bounds lark markdown by UTF-8 bytes without corrupting Chinese and keeps stable retry keys", async () => {
+    const calls: string[][] = []; const runner = { run: vi.fn(async (_command: string, args: readonly string[]) => { calls.push([...args]); return { code: 0, stdout: JSON.stringify({ ok: true, data: { message_id: `m-${calls.length}` } }), stderr: "" }; }) }; const input = { digestKey: `feishu:${"目标".repeat(80)}:2026-07-15`, markdown: `# 标题\n${"这是大量中文内容🙂。".repeat(2_000)}`, attachmentPath: "C:\\private\\完整日报.md", attachment: new TextEncoder().encode(`完整附件:${"原文".repeat(5_000)}`), signal: new AbortController().signal };
+    const make = () => new LarkCliDelivery({ target: { type: "open_id", id: "ou_a" }, runner, steps: { get: () => undefined, put: () => undefined } }); await make().deliver(input); await make().deliver(input);
+    const markdown = calls[0]![calls[0]!.indexOf("--markdown") + 1]!; expect(Buffer.byteLength(markdown, "utf8")).toBeLessThanOrEqual(8 * 1024); expect(markdown).toContain("完整内容见附件"); expect(markdown).not.toContain("�"); expect(new TextDecoder().decode(input.attachment)).toBe(`完整附件:${"原文".repeat(5_000)}`);
+    const idKeys = calls.map((argv) => argv[argv.indexOf("--idempotency-key") + 1]!); expect(idKeys[0]).toBe(idKeys[2]); expect(idKeys[1]).toBe(idKeys[3]); expect(idKeys[0]).not.toBe(idKeys[1]); expect(idKeys.every((key) => key.length <= 50)).toBe(true);
   });
 
   it("stores delivery step receipts durably in the claimed digest row", () => {
