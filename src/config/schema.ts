@@ -48,7 +48,7 @@ export const appConfigSchema = z
     connectors: z.object({
       baidu: z.object({ enabled: z.boolean(), authMode: z.literal("oauth2-access-token").optional() }).strict().optional(),
       x: z.object({ enabled: z.boolean(), authMode: z.literal("oauth2-pkce-user").optional() }).strict().optional(),
-      bilibili: z.object({ enabled: z.boolean(), authMode: z.literal("cookie").optional() }).strict().optional(),
+      bilibili: z.object({ enabled: z.boolean() }).strict().optional(),
       obsidian: z.object({ enabled: z.boolean(), vaultPath: z.string().trim().min(1).optional() }).strict().optional(),
       feishu: z.object({ enabled: z.boolean(), authMode: z.enum(["app-bot", "lark-cli-user"]).optional(), appId: z.string().trim().min(1).optional(), targetType: z.enum(["chat_id", "open_id"]).optional(), targetId: z.string().trim().min(1).optional(), schedule: z.literal("0 10 * * *").optional(), timezone: z.literal("Asia/Shanghai").optional() }).strict().superRefine((value, context) => { if (!value.enabled) return; for (const field of ["authMode", "targetType", "targetId"] as const) if (!value[field]) context.addIssue({ code: "custom", path: [field], message: `${field} is required when Feishu is enabled` }); if (value.authMode === "app-bot" && !value.appId) context.addIssue({ code: "custom", path: ["appId"], message: "appId is required for app-bot" }); if (value.authMode === "lark-cli-user" && value.appId) context.addIssue({ code: "custom", path: ["appId"], message: "appId must not be set for lark-cli-user" }); }).optional(),
     }).strict().optional(),

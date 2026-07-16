@@ -97,7 +97,18 @@ export interface AcquiredSource {
   descriptor: SourceDescriptor;
   files: string[];
   text?: string;
+  artifacts?: AcquisitionArtifact[];
+  sourceContext?: {
+    mediaAcquisition?: "metadata-only";
+    media?: Array<{ mediaKey: string; type: string; url?: string }>;
+  };
 }
+
+export type AcquisitionArtifact =
+  | { kind: "media"; path: string; mediaType: "video" | "audio"; screenshotAuthorized: boolean }
+  | { kind: "timed-subtitles"; path: string; format: "vtt" | "srt"; provenance: "platform" | "user" }
+  | { kind: "text"; text: string; path?: string; provenance: "platform-api" | "web" | "local" | "original" | "exported" }
+  | { kind: "document"; path: string; format: "pdf" | "docx"; provenance: "original" | "exported" };
 
 export interface SourceConnector {
   /** @throws {AppError} */

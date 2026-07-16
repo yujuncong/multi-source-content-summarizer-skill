@@ -5,7 +5,7 @@ import { WebConnector } from "../../src/sources/web/connector.js";
 function fake(handler: (url: URL, options: { method: string }) => Promise<Response>): SecureTransport { return { request: handler as SecureTransport["request"] }; }
 describe("public web connector", () => {
   it("extracts readable article text and a safe canonical URL", async () => {
-    const html = `<!doctype html><html><head><title>Example</title><link rel="canonical" href="http://example.com/article"></head><body><script>secret()</script><form>login</form><article><h1>Useful article</h1><p>${"Useful public content. ".repeat(20)}</p></article></body></html>`;
+    const html = `<!doctype html><html><head><title>Example</title><link rel="canonical" href="http://example.com/article?access_token=private&signature=signed#secret"></head><body><script>secret()</script><form>login</form><article><h1>Useful article</h1><p>${"Useful public content. ".repeat(20)}</p></article></body></html>`;
     const connector = new WebConnector({ transport: fake(async (_url, options) => { expect(options.method).toBe("GET"); return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "content-length": String(html.length) } }); }) });
     const acquired = await connector.acquire({ source: "https://example.com/start", signal: new AbortController().signal }, "unused");
     expect(acquired.descriptor.canonicalUrl).toBe("https://example.com/article");

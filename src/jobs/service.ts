@@ -24,6 +24,15 @@ function safeUrl(value: string | undefined): string | undefined {
   if (!value) return undefined; const url = new URL(value); url.username = ""; url.password = ""; url.search = ""; url.hash = ""; return url.toString();
 }
 function safeSource(source: SourceDescriptor): SourceDescriptor { const canonicalUrl = safeUrl(source.canonicalUrl); return { ...source, ...(canonicalUrl ? { canonicalUrl } : { canonicalUrl: undefined }) }; }
+function reacquisitionLocator(kind: SourceKind, original: string, descriptor: SourceDescriptor): string {
+  if (kind === "baidu" || kind === "local") return original;
+  const candidate = descriptor.canonicalUrl ?? original;
+  let url: URL;
+  try { url = new URL(candidate); } catch { throw new AppError({ code: "SOURCE_LOCATOR_UNSAFE", retryable: false, publicMessage: "The public source locator is invalid" }); }
+  if (!/^https?:$/.test(url.protocol) || url.username || url.password) throw new AppError({ code: "SOURCE_LOCATOR_UNSAFE", retryable: false, publicMessage: "The public source locator is unsafe" });
+  url.search = ""; url.hash = "";
+  return url.toString();
+}
 function stable(value: unknown): string { if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`; if (value && typeof value === "object") return `{${Object.entries(value as Record<string, unknown>).filter(([, item]) => item !== undefined).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => `${JSON.stringify(key)}:${stable(item)}`).join(",")}}`; return JSON.stringify(value); }
 function digest(value: unknown): string { return createHash("sha256").update(stable(value)).digest("hex"); }
 
@@ -44,7 +53,7 @@ export class JobService {
     if (!descriptor.canProcess) throw new AppError({ code: "SOURCE_CANNOT_PROCESS", retryable: false, publicMessage: descriptor.reason ?? "Source cannot be processed" });
     const sourceVersion = digest({ kind, contentId: descriptor.contentId, canonicalUrl: descriptor.canonicalUrl, publishedAt: descriptor.publishedAt, version: descriptor.version, sourceVersionHint: request.sourceVersionHint });
     const versionHash = `sha256:${digest({ sourceVersion, request })}`; const sourceKey = `${kind}:${descriptor.contentId}:${versionHash}`;
-    return this.publicJob(this.options.repository.finalizePending(pendingId, { sourceKey, source: descriptor, sourceLocator: source, request, sourceVersion, versionHash }));
+    return this.publicJob(this.options.repository.finalizePending(pendingId, { sourceKey, source: descriptor, sourceLocator: reacquisitionLocator(kind, source, descriptor), request, sourceVersion, versionHash }));
   }
 
   get(id: string): PublicJob {
@@ -58,7 +67,11 @@ export class JobService {
 
   retry(id: string): PublicJob { return this.publicJob(this.options.repository.retry(id)); }
   async cleanup(id: string, signal: AbortSignal): Promise<{ jobId: string; deferredUntil: string | null }> { this.get(id); const result = await this.options.cleanup.cleanup(id, signal); return { jobId: id, deferredUntil: result.deferredUntil }; }
-  async previewDigest(date: string, signal: AbortSignal) { if (!this.options.digest) this.digestUnavailable(); return this.options.digest!.preview(date, signal); }
+  async previewDigest(date: string, signal: AbortSignal): Promise<{ digestId: string; date: string; itemCount: number }> {
+    if (!this.options.digest) this.digestUnavailable();
+    const preview = await this.options.digest!.preview(date, signal);
+    return { digestId: preview.digestId, date: preview.date, itemCount: preview.itemCount };
+  }
   async sendDigest(date: string, signal: AbortSignal) { if (!this.options.digest) this.digestUnavailable(); return this.options.digest!.send(date, signal); }
 
   private digestUnavailable(): never { throw new AppError({ code: "DIGEST_UNAVAILABLE", retryable: false, publicMessage: "Digest delivery is unavailable until notification setup is complete" }); }
