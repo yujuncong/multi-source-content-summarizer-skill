@@ -38,6 +38,38 @@ describe("Bilibili connector", () => {
     expect(calls[1]?.[1]).not.toContain("--cookies-from-browser");
   });
 
+  it("downloads public bounded media alongside subtitles only when screenshot evidence is requested", async () => {
+    const dir = target(); const calls: string[][] = [];
+    const runner: ProcessRunner = { run: vi.fn(async (_command, args) => {
+      calls.push(args);
+      if (args.includes("--dump-single-json")) return { code: 0, stdout: JSON.stringify(publicMetadata), stderr: "" };
+      if (args.includes("--write-subs")) writeFileSync(producedPath(args, "en.vtt"), "WEBVTT\n\n00:00.000 --> 00:01.000\nHello");
+      else writeFileSync(producedPath(args, "mp4"), "video");
+      return { code: 0, stdout: "", stderr: "" };
+    }) };
+    const connector = new BilibiliConnector({ runner, maxMediaBytes: 2048 });
+    const result = await connector.acquire({ source: publicMetadata.webpage_url, signal: new AbortController().signal, intent: { screenshots: { requested: true, maxCount: 3 } } }, dir);
+    expect(calls).toHaveLength(3);
+    expect(calls[1]).toEqual(expect.arrayContaining(["--write-subs", "--skip-download"]));
+    expect(calls[2]).toEqual(expect.arrayContaining(["--max-filesize", "2048", "--no-part", "--no-overwrites"]));
+    expect(calls.flat()).not.toContain("--cookies-from-browser");
+    expect(result.artifacts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "timed-subtitles", format: "vtt", provenance: "platform" }),
+      expect.objectContaining({ kind: "media", mediaType: "video", screenshotAuthorized: true }),
+    ]));
+    expect(result.files).toHaveLength(2);
+  });
+
+  it("rejects an audio-only artifact when video frame evidence was requested", async () => {
+    const dir = target();
+    const runner: ProcessRunner = { run: async (_command, args) => {
+      if (args.includes("--dump-single-json")) return { code: 0, stdout: JSON.stringify(publicMetadata), stderr: "" };
+      writeFileSync(producedPath(args, args.includes("--write-subs") ? "en.vtt" : "m4a"), args.includes("--write-subs") ? "WEBVTT\n\n00:00.000 --> 00:01.000\nHello" : "audio");
+      return { code: 0, stdout: "", stderr: "" };
+    } };
+    await expect(new BilibiliConnector({ runner, maxMediaBytes: 2048 }).acquire({ source: publicMetadata.webpage_url, signal: new AbortController().signal, intent: { screenshots: { requested: true, maxCount: 1 } } }, dir)).rejects.toMatchObject({ code: "BILIBILI_ACQUIRE_FAILED" });
+  });
+
   it("downloads media only after public metadata permission and expected-size checks", async () => {
     const dir = target(); const calls: string[][] = [];
     const runner: ProcessRunner = { run: async (_command, args) => { calls.push(args); if (args.includes("--dump-single-json")) return { code: 0, stdout: JSON.stringify({ ...publicMetadata, subtitles: {}, automatic_captions: {} }), stderr: "" }; writeFileSync(producedPath(args, "mp4"), "video"); return { code: 0, stdout: "", stderr: "" }; } };

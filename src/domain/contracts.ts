@@ -91,6 +91,7 @@ export interface PublishReceipt {
 export interface AdapterInput {
   source: string;
   signal: AbortSignal;
+  intent?: { screenshots: { requested: boolean; maxCount: number } };
 }
 
 export interface AcquiredSource {

@@ -85,15 +85,15 @@ function pipeline(config: AppConfig, repository: JobRepository, sourceConnectors
   const output = config.connectors?.obsidian?.enabled === false ? undefined : dependencies.outputAdapter ?? createObsidianOutputAdapter({ vaultPath: config.obsidian.vaultPath, staging: true });
   const transcription = lazyClient(config, "transcription"); const vision = lazyClient(config, "vision"); const summary = lazyClient(config, "summary");
   return {
-    async acquire({ source, sourceLocator, targetDir, signal }) {
+    async acquire({ source, sourceLocator, request, targetDir, signal }) {
       const connector = sourceConnectors[source.kind]; if (!connector) throw new AppError({ code: "SOURCE_UNAVAILABLE", retryable: false, publicMessage: `Source connector is unavailable: ${source.kind}` });
-      return connector.acquire({ source: sourceLocator, signal }, targetDir);
+      return connector.acquire({ source: sourceLocator, signal, intent: { screenshots: { requested: request.screenshots.policy !== "none" && request.screenshots.maxCount > 0, maxCount: request.screenshots.maxCount } } }, targetDir);
     },
     async transcribe({ acquired, targetDir, signal }) {
       const subtitles = acquired.artifacts?.filter((artifact) => artifact.kind === "timed-subtitles") ?? [];
-      if (subtitles.length) { const transcript = (await Promise.all(subtitles.map(async (artifact) => parseTimedSubtitles(await readFile(artifact.path, "utf8"), artifact.format)))).flat().sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs); return { transcript, files: [] }; }
+      const subtitleTranscript = subtitles.length ? (await Promise.all(subtitles.map(async (artifact) => parseTimedSubtitles(await readFile(artifact.path, "utf8"), artifact.format)))).flat().sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs) : undefined;
       const media = acquired.artifacts?.find((artifact) => artifact.kind === "media") ?? (!acquired.artifacts && acquired.files[0] ? { kind: "media" as const, path: acquired.files[0], mediaType: acquired.descriptor.media === "audio" ? "audio" as const : "video" as const, screenshotAuthorized: acquired.descriptor.kind === "local" || acquired.descriptor.kind === "baidu" } : undefined);
-      if (!media) return { transcript: [] as TranscriptSegment[], files: [] };
+      if (!media) return { transcript: subtitleTranscript ?? [] as TranscriptSegment[], files: [] };
       const ready = path.join(targetDir, ".mscs-transcribe-ready"); await removeOwnedDirectory(targetDir, ready);
       const prepared = await (dependencies.mediaProcessorFactory?.(signal) ?? new MediaProcessor({ signal })).prepare(media.path, targetDir); const generatedRoot = path.dirname(prepared.audioPath);
       await renameDirectoryWithRetry(generatedRoot, ready, { signal });
@@ -102,6 +102,7 @@ function pipeline(config: AppConfig, repository: JobRepository, sourceConnectors
         const candidate = prepared.candidates[index]!; const current = path.join(ready, path.relative(generatedRoot, candidate.path)); const renamed = path.join(path.dirname(current), `${candidate.timestampMs}-${index}.jpg`); await rename(current, renamed); candidates.push({ ...candidate, path: renamed });
       }
       try {
+        if (subtitleTranscript) return { transcript: subtitleTranscript, files: [audioPath, ...candidates.map((candidate) => candidate.path)] };
         const provider = dependencies.transcriptionProvider ?? createTranscriptionProvider(transcription() as unknown as Parameters<typeof createTranscriptionProvider>[0]); const transcript = await provider.transcribe({ mediaPath: audioPath, signal });
         return { transcript, files: [audioPath, ...candidates.map((candidate) => candidate.path)] };
       } catch (error) { await removeOwnedDirectory(targetDir, ready); throw error; }

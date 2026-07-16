@@ -51,8 +51,9 @@ function fixture(overrides: Partial<WorkerPipeline> = {}) {
   };
   const receipt: PublishReceipt = { sourceNote: "note.md", cards: [], retainedAttachments: [], verified: true };
   const pipeline: WorkerPipeline = {
-    acquire: async ({ source: value, targetDir, signal }) => {
+    acquire: async ({ source: value, request, targetDir, signal }) => {
       expect(signal).toBeInstanceOf(AbortSignal);
+      expect(request).toEqual(expect.objectContaining({ screenshots: expect.any(Object) }));
       calls.push("acquire");
       const media = path.join(targetDir, "video.mp4"); writeFileSync(media, "video"); return { descriptor: value, files: [media] };
     },
