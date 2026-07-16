@@ -179,11 +179,20 @@ describe("JobWorker", () => {
 
   it("renews ownership during a stage that lasts longer than the lease", async () => {
     let release!: () => void; const gate = new Promise<void>((resolve) => { release = resolve; });
-    const value = fixture({ acquire: async ({ source, targetDir }) => { await gate; const media = path.join(targetDir, "slow.mp4"); writeFileSync(media, "video"); return { descriptor: source, files: [media] }; } });
-    const first = new JobWorker({ repository: value.repository, cacheRoot: value.cacheRoot, pipeline: value.pipeline, workerId: "short-a", leaseMs: 90 });
-    const second = new JobWorker({ repository: value.repository, cacheRoot: value.cacheRoot, pipeline: value.pipeline, workerId: "short-b", leaseMs: 90 });
-    const running = first.runOnce(new AbortController().signal); await new Promise((resolve) => setTimeout(resolve, 200));
-    await expect(second.runOnce(new AbortController().signal)).resolves.toBeUndefined(); release(); await expect(running).resolves.toMatchObject({ state: "completed" });
+    let entered!: () => void; const acquireStarted = new Promise<void>((resolve) => { entered = resolve; });
+    const value = fixture({ acquire: async ({ source, targetDir }) => { entered(); await gate; const media = path.join(targetDir, "slow.mp4"); writeFileSync(media, "video"); return { descriptor: source, files: [media] }; } });
+    const first = new JobWorker({ repository: value.repository, cacheRoot: value.cacheRoot, pipeline: value.pipeline, workerId: "short-a", leaseMs: 900 });
+    const second = new JobWorker({ repository: value.repository, cacheRoot: value.cacheRoot, pipeline: value.pipeline, workerId: "short-b", leaseMs: 900 });
+    const leaseUntil = () => (value.database.prepare("SELECT lease_until FROM jobs WHERE id = ?").get(value.job.id) as { lease_until: string }).lease_until;
+    const running = first.runOnce(new AbortController().signal);
+    try {
+      await acquireStarted;
+      const originalLease = leaseUntil();
+      await vi.waitFor(() => expect(leaseUntil()).not.toBe(originalLease), { timeout: 10_000, interval: 10 });
+      await new Promise((resolve) => setTimeout(resolve, Math.max(0, Date.parse(originalLease) - Date.now() + 50)));
+      await expect(second.runOnce(new AbortController().signal)).resolves.toBeUndefined();
+    } finally { release(); }
+    await expect(running).resolves.toMatchObject({ state: "completed" });
   });
 
   it("rejects a stale claimant even when the replacement uses the same workerId", async () => {
