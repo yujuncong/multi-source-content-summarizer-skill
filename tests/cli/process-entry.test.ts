@@ -65,7 +65,7 @@ describe("real CLI process entry", () => {
       timeout: 30_000,
     });
 
-    expect(doctor.status).toBe(0);
+    expect(doctor.status, `${doctor.stdout}\n${doctor.stderr}`).toBe(0);
     expect(() => JSON.parse(doctor.stdout)).not.toThrow();
     expect(JSON.parse(doctor.stdout)).toEqual(expect.arrayContaining([
       expect.objectContaining({ capability: "api:baidu", status: "disabled" }),

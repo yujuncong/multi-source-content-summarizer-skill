@@ -129,6 +129,18 @@ function migrateUnsafe(database: Database.Database): void {
   for (const [name, definition] of Object.entries(additions)) {
     if (!columns.has(name)) database.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${definition}`);
   }
+  if (!columns.has("source_locator")) {
+    const rows = database.prepare("SELECT id, source_json, state, updated_at FROM jobs WHERE source_locator = ''").all() as Array<{ id: string; source_json: string; state: string; updated_at: string }>;
+    const recover = database.prepare("UPDATE jobs SET source_locator = ? WHERE id = ?");
+    const fail = database.prepare("UPDATE jobs SET state = 'failed', checkpoint_state = ?, error_json = ?, failed_at = updated_at, expires_at = ? WHERE id = ?");
+    for (const row of rows) {
+      let source: { kind?: string; canonicalUrl?: string } = {};
+      try { source = JSON.parse(row.source_json) as typeof source; } catch { /* handled as unrecoverable */ }
+      const canonical = source.canonicalUrl;
+      if (["web", "x", "bilibili"].includes(source.kind ?? "") && typeof canonical === "string" && /^https?:\/\//.test(canonical)) recover.run(canonical, row.id);
+      else if (row.state === "queued" || row.state === "acquiring") fail.run(row.state, JSON.stringify({ code: "LEGACY_SOURCE_LOCATOR_UNRECOVERABLE", retryable: false, publicMessage: "This pre-upgrade job cannot safely reacquire its source; create a new job with the original locator" }), new Date(new Date(row.updated_at).getTime() + 86_400_000).toISOString(), row.id);
+    }
+  }
   database.exec("UPDATE jobs SET completed_at = updated_at WHERE state = 'completed' AND completed_at IS NULL");
   database.exec("UPDATE jobs SET failed_at = updated_at WHERE state = 'failed' AND failed_at IS NULL");
   const artifactColumns = new Set(

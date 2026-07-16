@@ -54,6 +54,14 @@ function fakeProbes(): DoctorProbes {
 }
 
 describe("runDoctor", () => {
+  it("always probes FFmpeg and ffprobe because the local media connector is bundled", async () => {
+    const calls: string[] = []; const probes = fakeProbes(); probes.binary = async (binary) => { calls.push(binary); return { ok: true, verified: true }; };
+    const report = await runDoctor({ models: { transcription: { model: "a" }, vision: { model: "b" }, summary: { model: "c" } }, connectors: {}, secrets: {} }, probes);
+    expect(calls).toEqual(expect.arrayContaining(["ffmpeg", "ffprobe"]));
+    expect(report.find((entry) => entry.capability === "binary:ffmpeg")).toMatchObject({ enabled: true, status: "available" });
+    expect(report.find((entry) => entry.capability === "binary:yt-dlp")).toMatchObject({ enabled: false, status: "disabled" });
+  });
+
   it("never includes raw secrets in JSON or human-readable output", async () => {
     const report = await runDoctor(configWithSecret("sk-visible"), fakeProbes());
 

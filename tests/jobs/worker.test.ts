@@ -69,6 +69,12 @@ function fixture(overrides: Partial<WorkerPipeline> = {}) {
 }
 
 describe("JobWorker", () => {
+  it("terminally fails a legacy post-acquisition job only when its checkpoint is missing and locator cannot be recovered", async () => {
+    const value = fixture(); value.database.prepare("UPDATE jobs SET state = 'transcribing', checkpoint_state = 'transcribing', source_locator = '' WHERE id = ?").run(value.job.id);
+    await expect(value.worker.runOnce(new AbortController().signal)).rejects.toMatchObject({ code: "LEGACY_SOURCE_LOCATOR_UNRECOVERABLE", retryable: false });
+    expect(value.calls).toEqual([]); expect(value.repository.get(value.job.id)).toMatchObject({ state: "failed", nextAttemptAt: null, error: { code: "LEGACY_SOURCE_LOCATOR_UNRECOVERABLE" } });
+  });
+
   it("persists the exact stage sequence, checkpoint artifacts, verified publish, then cleanup", async () => {
     const value = fixture();
 

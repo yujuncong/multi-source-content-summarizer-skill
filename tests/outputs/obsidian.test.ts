@@ -27,6 +27,22 @@ function fixture() {
 }
 
 describe("Obsidian output", () => {
+  it("publishes quoted web evidence without inventing a media timestamp", async () => {
+    const value = fixture();
+    const source: SourceDescriptor = { kind: "web", contentId: "article", title: "Article", canonicalUrl: "https://example.com/article", canProcess: true, media: "text" };
+    const quote = "Exact quoted article text";
+    const summary: SummaryResult = { abstract: "Summary", abstractEvidence: [{ sourceQuote: quote }], sections: [], cards: [] };
+
+    const receipt = await createObsidianOutputAdapter({ vaultPath: value.vault }).publish(
+      { source, summary, signal: new AbortController().signal }, { versionHash: "text-v1" },
+    );
+
+    const note = readFileSync(receipt.sourceNote, "utf8");
+    expect(note).toContain(quote);
+    expect(note).toContain("来源: <https://example.com/article>");
+    expect(note).not.toMatch(/00:00:00/);
+  });
+
   it("publishes a complete source note, retained screenshots, and only supported bidirectional card links", async () => {
     const value = fixture();
     const receipt = await createObsidianOutputAdapter({ vaultPath: value.vault }).publish(
