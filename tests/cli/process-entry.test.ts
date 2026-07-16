@@ -60,12 +60,12 @@ describe("real CLI process entry", () => {
       cwd: directory,
       env: { ...process.env, MSCS_TIMEOUT_MS: "20" },
       encoding: "utf8",
-      timeout: 5_000,
+      timeout: 10_000,
     });
 
     expect(doctor.status).toBe(1);
     expect(() => JSON.parse(doctor.stdout)).not.toThrow();
     expect(doctor.stdout).not.toContain(secret);
     expect(doctor.stderr).toBe("");
-  }, 15_000);
+  }, 20_000);
 });

@@ -84,6 +84,11 @@ describe("runSetup", () => {
     expect(JSON.stringify(result)).not.toMatch(/baidu-access-token|x-read-token|bili-cookie|feishu-secret/);
   });
 
+  it("configures verified lark-cli user mode without requesting app credentials", async () => {
+    const io = new ScriptedPromptIo(["openai", "no", "t", "openai", "no", "v", "openai", "no", "s", "no", "no", "no", "no", "yes", "lark-cli-user", "verified", "open_id", "ou_a"]); const result = await runSetup(io, fakeProbes()); io.assertExhausted();
+    expect(result.connectors.feishu).toMatchObject({ enabled: true, authMode: "lark-cli-user", targetType: "open_id", targetId: "ou_a" }); expect(result.secrets.feishuAppSecret).toBeUndefined(); expect(io.questions.join("\n")).toMatch(/auth status --verify.*im:message\.send_as_user/i);
+  });
+
   it("rejects base URLs containing credentials, query parameters, or fragments", async () => {
     for (const invalid of [
       "https://user:pass@example.test/v1",

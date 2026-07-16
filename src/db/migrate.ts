@@ -70,6 +70,9 @@ function migrateUnsafe(database: Database.Database): void {
       receipt_json TEXT,
       error_json TEXT,
       attachment_path TEXT,
+      cleanup_attempts INTEGER NOT NULL DEFAULT 0,
+      cleanup_next_attempt_at TEXT,
+      cleanup_error_json TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       sent_at TEXT
@@ -86,7 +89,8 @@ function migrateUnsafe(database: Database.Database): void {
         id TEXT PRIMARY KEY, digest_key TEXT NOT NULL UNIQUE, target TEXT NOT NULL, digest_date TEXT NOT NULL,
         status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, lease_token TEXT, lease_until TEXT,
         next_attempt_at TEXT, steps_json TEXT NOT NULL DEFAULT '{}', receipt_json TEXT, error_json TEXT,
-        attachment_path TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, sent_at TEXT
+        attachment_path TEXT, cleanup_attempts INTEGER NOT NULL DEFAULT 0, cleanup_next_attempt_at TEXT, cleanup_error_json TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, sent_at TEXT
       );
       INSERT INTO digests (id, digest_key, target, digest_date, status, receipt_json, created_at, updated_at, sent_at)
         SELECT id, 'legacy:' || digest_date, 'legacy', digest_date, 'sent', '{}', sent_at, sent_at, sent_at FROM digests_legacy;
@@ -94,6 +98,8 @@ function migrateUnsafe(database: Database.Database): void {
       CREATE UNIQUE INDEX digests_target_date_unique ON digests(target, digest_date);
     `);
   }
+  const currentDigestColumns = new Set((database.prepare("PRAGMA table_info(digests)").all() as Array<{ name: string }>).map((row) => row.name));
+  for (const [name, definition] of Object.entries({ cleanup_attempts: "INTEGER NOT NULL DEFAULT 0", cleanup_next_attempt_at: "TEXT", cleanup_error_json: "TEXT" })) if (!currentDigestColumns.has(name)) database.exec(`ALTER TABLE digests ADD COLUMN ${name} ${definition}`);
   database.exec("CREATE UNIQUE INDEX IF NOT EXISTS digests_target_date_unique ON digests(target, digest_date)");
 
   const columns = new Set(
@@ -121,6 +127,8 @@ function migrateUnsafe(database: Database.Database): void {
   for (const [name, definition] of Object.entries(additions)) {
     if (!columns.has(name)) database.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${definition}`);
   }
+  database.exec("UPDATE jobs SET completed_at = updated_at WHERE state = 'completed' AND completed_at IS NULL");
+  database.exec("UPDATE jobs SET failed_at = updated_at WHERE state = 'failed' AND failed_at IS NULL");
   const artifactColumns = new Set(
     (database.prepare("PRAGMA table_info(artifacts)").all() as Array<{ name: string }>).map((row) => row.name),
   );

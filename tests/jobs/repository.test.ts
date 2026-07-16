@@ -198,6 +198,12 @@ describe("JobRepository", () => {
     const upgraded = openDatabase(dbPath); openDatabases.push(upgraded); expect(upgraded.prepare("SELECT digest_key, target, status, sent_at FROM digests").get()).toEqual({ digest_key: "legacy:2026-07-15", target: "legacy", status: "sent", sent_at: "2026-07-16T02:00:00.000Z" });
   });
 
+  it("backfills immutable terminal timestamps once during migration", () => {
+    const { database, path, repository } = createRepository(); const completed = repository.create(fixtureJob({ sourceKey: "web:completed" })); const failed = repository.create(fixtureJob({ sourceKey: "web:failed" })); const old = "2026-07-14T16:05:00.000Z";
+    database.prepare("UPDATE jobs SET state = 'completed', publishing_verified = 1, completed_at = NULL, updated_at = ? WHERE id = ?").run(old, completed.id); database.prepare("UPDATE jobs SET state = 'failed', failed_at = NULL, updated_at = ? WHERE id = ?").run(old, failed.id); database.close(); openDatabases.splice(openDatabases.indexOf(database), 1); const reopened = openDatabase(path); openDatabases.push(reopened); const upgraded = new JobRepository(reopened);
+    expect(reopened.prepare("SELECT completed_at FROM jobs WHERE id = ?").pluck().get(completed.id)).toBe(old); expect(reopened.prepare("SELECT failed_at FROM jobs WHERE id = ?").pluck().get(failed.id)).toBe(old); reopened.prepare("UPDATE jobs SET updated_at = '2026-07-20T00:00:00.000Z' WHERE id = ?").run(completed.id); expect(upgraded.listDigestJobs("2026-07-14T16:00:00.000Z", "2026-07-15T16:00:00.000Z").map((job) => job.id)).toContain(completed.id);
+  });
+
   it("transactionally resolves legacy duplicate artifact kinds before restoring uniqueness", () => {
     const { database, path, repository } = createRepository(); const job = repository.create(fixtureJob());
     database.exec("DROP INDEX artifacts_job_kind_unique");

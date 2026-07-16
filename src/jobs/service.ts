@@ -16,7 +16,7 @@ export interface PublicJob { id: string; state: JobState; checkpoint: JobState |
 export interface CleanupService { cleanup(jobId: string, signal: AbortSignal): Promise<{ deferredUntil: string | null }> }
 export interface DigestService {
   preview(date: string, signal: AbortSignal): Promise<{ digestId: string; date: string; itemCount: number }>;
-  send(date: string, signal: AbortSignal): Promise<{ digestId: string; sent: boolean }>;
+  send(date: string, signal: AbortSignal, options?: { retryTerminal?: boolean }): Promise<{ digestId: string; sent: boolean; outcome?: "sent" | "empty" | "in_progress" | "retry" | "terminal" | "cleanup"; nextAttemptAt?: string }>;
 }
 export interface JobServiceOptions { repository: JobRepository; connectors: Partial<Record<SourceKind, SourceConnector>>; cleanup: CleanupService; digest?: DigestService }
 

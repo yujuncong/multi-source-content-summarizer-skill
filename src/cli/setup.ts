@@ -129,10 +129,11 @@ export async function runSetup(
   const feishuEnabled = await askYesNo(io, "Enable Feishu app-bot publishing?", options);
   const feishuMode = feishuEnabled ? await askRequired(io, "Feishu delivery mode (app-bot or lark-cli-user)", options) : undefined;
   if (feishuMode !== undefined && feishuMode !== "app-bot" && feishuMode !== "lark-cli-user") throw new Error("Unsupported Feishu delivery mode");
-  const appId = feishuMode === "app-bot" ? await askRequired(io, "Feishu app ID", options) : undefined;
+  const appId = feishuMode === "app-bot" ? await askRequired(io, "Feishu app ID (bot scopes: im:message:send_as_bot and im:resource)", options) : undefined;
   if (feishuEnabled) {
     if (feishuMode === "app-bot") secrets.feishuAppSecret = await askSecretRequired(io, "Feishu app secret (stored in environment only)", options);
   }
+  if (feishuMode === "lark-cli-user") await askRequired(io, "Confirm `lark-cli auth status --verify` passed with im:message and im:message.send_as_user (type verified)", options).then((value) => { if (value !== "verified") throw new Error("lark-cli user authentication was not verified"); });
   const targetType = feishuEnabled ? await askRequired(io, "Feishu receive ID type (chat_id or open_id)", options) : undefined;
   if (targetType !== undefined && targetType !== "chat_id" && targetType !== "open_id") throw new Error("Unsupported Feishu target type");
   const targetId = feishuEnabled ? await askRequired(io, "Feishu chat_id or open_id target", options) : undefined;

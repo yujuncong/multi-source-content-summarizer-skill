@@ -81,6 +81,13 @@ describe("parseConfig", () => {
     const config = parseConfig({ ...validConfig, connectors: { feishu: { enabled: true, authMode: "app-bot", appId: "cli_a", targetType: "chat_id", targetId: "oc_a", schedule: "0 10 * * *", timezone: "Asia/Shanghai" } } }, { FEISHU_APP_SECRET: "feishu-secret" });
     expect(config.connectors?.feishu).toMatchObject({ targetId: "oc_a", schedule: "0 10 * * *", timezone: "Asia/Shanghai" }); expect(config.secrets.feishuAppSecret).toBe("feishu-secret"); expect(JSON.stringify(config)).not.toContain("feishu-secret");
   });
+
+  it("requires complete mode-specific Feishu configuration and bot secret", () => {
+    const base = { ...validConfig, connectors: { feishu: { enabled: true, authMode: "app-bot", targetType: "chat_id", targetId: "oc_a", schedule: "0 10 * * *", timezone: "Asia/Shanghai" } } };
+    expect(() => parseConfig(base, { FEISHU_APP_SECRET: "secret" })).toThrow(/appId/i);
+    expect(() => parseConfig({ ...validConfig, connectors: { feishu: { enabled: true, authMode: "app-bot", appId: "cli_a", targetType: "chat_id", targetId: "oc_a" } } }, {})).toThrow(/FEISHU_APP_SECRET/i);
+    expect(() => parseConfig({ ...validConfig, connectors: { feishu: { enabled: true, authMode: "lark-cli-user", targetType: "open_id", targetId: "ou_a", appId: "must-not-be-used" } } })).toThrow(/appId/i);
+  });
 });
 
 describe("loadConfig", () => {

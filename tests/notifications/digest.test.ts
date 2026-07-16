@@ -19,9 +19,9 @@ function fixture() {
 }
 
 function insertJob(database: ReturnType<typeof openDatabase>, input: { id: string; state: "completed" | "failed"; at: string; title: string }) {
-  database.prepare(`INSERT INTO jobs (id, source_key, source_json, request_json, source_version, version_hash, state, checkpoint_state, error_json, failed_at, publishing_verified, created_at, updated_at)
-    VALUES (?, ?, ?, ?, 'v1', 'h1', ?, 'publishing', ?, ?, ?, ?, ?)`)
-    .run(input.id, `web:${input.id}`, JSON.stringify({ kind: "web", contentId: input.id, title: input.title, canonicalUrl: `https://example.com/${input.id}?token=hidden`, canProcess: true, media: "text" }), JSON.stringify({ summaryInstructions: "Summarize", obsidian: { project: "Research", tags: [] }, screenshots: { policy: "key", maxCount: 2 } }), input.state, input.state === "failed" ? JSON.stringify({ code: "SOURCE_FAILED", retryable: false, publicMessage: "Source unavailable" }) : null, input.state === "failed" ? input.at : null, input.state === "completed" ? 1 : 0, input.at, input.at);
+  database.prepare(`INSERT INTO jobs (id, source_key, source_json, request_json, source_version, version_hash, state, checkpoint_state, error_json, failed_at, completed_at, publishing_verified, created_at, updated_at)
+    VALUES (?, ?, ?, ?, 'v1', 'h1', ?, 'publishing', ?, ?, ?, ?, ?, ?)`)
+    .run(input.id, `web:${input.id}`, JSON.stringify({ kind: "web", contentId: input.id, title: input.title, canonicalUrl: `https://example.com/${input.id}?token=hidden`, canProcess: true, media: "text" }), JSON.stringify({ summaryInstructions: "Summarize", obsidian: { project: "Research", tags: [] }, screenshots: { policy: "key", maxCount: 2 } }), input.state, input.state === "failed" ? JSON.stringify({ code: "SOURCE_FAILED", retryable: false, publicMessage: "Source unavailable" }) : null, input.state === "failed" ? input.at : null, input.state === "completed" ? input.at : null, input.state === "completed" ? 1 : 0, input.at, input.at);
   if (input.state === "completed") {
     database.prepare("INSERT INTO artifacts (id, job_id, kind, path, metadata_json, created_at) VALUES (?, ?, 'summary', ?, ?, ?)")
       .run(`${input.id}-summary`, input.id, path.join("private", `${input.id}.json`), JSON.stringify({ summary: { abstract: `Conclusion for ${input.title}`, abstractEvidence: [], sections: [], cards: [{ slug: "key-card", title: "Key Card", summary: "Card summary", body: "Body", links: [], provenance: "extracted", evidence: [] }] } }), input.at);
@@ -87,5 +87,17 @@ describe("daily digest", () => {
     const { root, database, repository } = fixture(); insertJob(database, { id: "done", state: "completed", at: "2026-07-14T16:05:00.000Z", title: "Item" }); const factory = vi.fn(() => ({ deliver: vi.fn(async () => ({ messageId: "m", fileMessageId: "fm", fileKey: "f" })) }));
     const service = new DailyDigestService({ repository, target: "chat", cacheRoot: root, deliveryFactory: factory, now: () => new Date("2026-07-16T02:00:00Z") }); await service.send("2026-07-15", new AbortController().signal);
     expect(factory).toHaveBeenCalledWith({ digestKey: "feishu:chat:2026-07-15", claimToken: expect.any(String) });
+  });
+
+  it("marks nonretryable delivery dead and requires explicit manual reset", async () => {
+    const { root, database, repository } = fixture(); insertJob(database, { id: "done", state: "completed", at: "2026-07-14T16:05:00.000Z", title: "Item" }); const delivery = { deliver: vi.fn(async () => { throw new AppError({ code: "DENIED", retryable: false, publicMessage: "Denied" }); }) };
+    const service = new DailyDigestService({ repository, target: "chat", cacheRoot: root, delivery, now: () => new Date("2026-07-16T02:00:00Z") }); await expect(service.send("2026-07-15", new AbortController().signal)).rejects.toMatchObject({ code: "DENIED" }); expect(repository.getDigest("feishu:chat:2026-07-15")?.status).toBe("dead");
+    await expect(service.send("2026-07-15", new AbortController().signal)).resolves.toMatchObject({ outcome: "terminal" }); await expect(service.send("2026-07-15", new AbortController().signal, { retryTerminal: true })).rejects.toMatchObject({ code: "DENIED" }); expect(delivery.deliver).toHaveBeenCalledTimes(2);
+  });
+
+  it("persists cleanup-only retries and never resends after delivery succeeded", async () => {
+    const { root, database, repository } = fixture(); insertJob(database, { id: "done", state: "completed", at: "2026-07-14T16:05:00.000Z", title: "Item" }); let cleanupCalls = 0; const removeFile = vi.fn(async () => { cleanupCalls += 1; if (cleanupCalls === 1) throw new Error("locked"); }); const delivery = { deliver: vi.fn(async () => ({ messageId: "m", fileMessageId: "fm", fileKey: "f" })) }; let now = new Date("2026-07-16T02:00:00Z"); const service = new DailyDigestService({ repository, target: "chat", cacheRoot: root, delivery, removeFile, now: () => now });
+    await expect(service.send("2026-07-15", new AbortController().signal)).resolves.toMatchObject({ sent: true, outcome: "cleanup", cleanupPending: true }); expect(repository.getDigest("feishu:chat:2026-07-15")).toMatchObject({ status: "cleanup", attachmentPath: expect.any(String) });
+    now = new Date("2026-07-16T02:01:00Z"); await expect(service.send("2026-07-15", new AbortController().signal)).resolves.toMatchObject({ sent: true, outcome: "sent" }); expect(delivery.deliver).toHaveBeenCalledTimes(1); expect(repository.getDigest("feishu:chat:2026-07-15")).toMatchObject({ status: "sent", attachmentPath: null });
   });
 });
