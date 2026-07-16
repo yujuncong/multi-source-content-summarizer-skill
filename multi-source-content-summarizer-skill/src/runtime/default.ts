@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, readFile, readdir } from "node:fs/promises";
+import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, rm } from "node:fs/promises";
 import path from "node:path";
 
 import { parse as parseEnv } from "dotenv";
@@ -12,11 +12,11 @@ import { CacheManager } from "../cache/manager.js";
 import { loadConfig } from "../config/load.js";
 import type { AppConfig } from "../config/schema.js";
 import { openDatabase } from "../db/database.js";
-import type { FrameEvidence, SourceConnector, SourceKind, TranscriptSegment, VisionProvider } from "../domain/contracts.js";
+import type { FrameEvidence, OutputAdapter, SourceConnector, SourceKind, SummaryProvider, TranscriptSegment, TranscriptionProvider, VisionProvider } from "../domain/contracts.js";
 import { AppError } from "../domain/errors.js";
 import { JobRepository } from "../jobs/repository.js";
 import { JobService, type DigestService } from "../jobs/service.js";
-import { JobWorker, type WorkerPipeline } from "../jobs/worker.js";
+import { JobWorker, type JobWorkerOptions, type WorkerPipeline } from "../jobs/worker.js";
 import { MediaProcessor } from "../media/process.js";
 import { DailyDigestService } from "../notifications/digest.js";
 import { FeishuBotDelivery, LarkCliDelivery, RepositoryDigestStepStore } from "../notifications/feishu.js";
@@ -30,7 +30,15 @@ import { XConnector } from "../sources/x/connector.js";
 import { LocalFileConnector } from "../sources/local/connector.js";
 
 type Environment = Readonly<Record<string, string | undefined>>;
-export interface DefaultRuntimeOptions { cwd?: string; environment?: Environment }
+export interface RuntimeDependencies {
+  connectors?: Partial<Record<SourceKind, SourceConnector>>;
+  transcriptionProvider?: TranscriptionProvider;
+  visionProvider?: VisionProvider;
+  summaryProvider?: SummaryProvider;
+  outputAdapter?: OutputAdapter;
+  mediaProcessorFactory?: (signal: AbortSignal) => Pick<MediaProcessor, "prepare">;
+}
+export interface DefaultRuntimeOptions { cwd?: string; environment?: Environment; dependencies?: RuntimeDependencies; worker?: Partial<Pick<JobWorkerOptions, "workerId" | "retry" | "crashHook" | "leaseMs">> }
 export interface MscsRuntime { service: JobService; worker: JobWorker; digest?: DigestService; close(): void }
 
 async function fileEnvironment(cwd: string): Promise<Record<string, string>> {
@@ -46,20 +54,20 @@ function lazyClient(config: AppConfig, capability: "transcription" | "vision" | 
   };
 }
 
-async function frameFiles(root: string): Promise<string[]> {
-  const output: string[] = [];
-  for (const name of await readdir(root, { withFileTypes: true })) {
-    const target = path.join(root, name.name);
-    if (name.isDirectory() && !name.isSymbolicLink()) output.push(...await frameFiles(target));
-    else if (name.isFile() && /\.(?:jpe?g|png|webp)$/i.test(name.name)) output.push(target);
-  }
-  return output.sort();
+async function removeOwnedDirectory(jobDir: string, target: string): Promise<void> {
+  try {
+    const root = await realpath(jobDir); const lexical = path.resolve(target); const stats = await lstat(lexical); const resolved = await realpath(lexical); const relative = path.relative(root, resolved);
+    if (!stats.isDirectory() || stats.isSymbolicLink() || resolved !== lexical || relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new AppError({ code: "RUNTIME_STAGING_UNSAFE", retryable: false, publicMessage: "Runtime staging directory is unsafe" });
+    await rm(lexical, { recursive: true, force: false });
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
 }
 
-export async function analyzeFramesWithProvider(files: readonly string[], jobDir: string, provider: VisionProvider, signal: AbortSignal): Promise<{ frames: FrameEvidence[]; files: string[] }> {
+export async function analyzeFramesWithProvider(files: readonly { path: string; timestampMs: number }[], jobDir: string, provider: VisionProvider, signal: AbortSignal): Promise<{ frames: FrameEvidence[]; files: string[] }> {
   const targetDir = path.join(jobDir, `.vision-input-${randomUUID()}`); await mkdir(targetDir, { mode: 0o700 }); const copies: string[] = [];
-  for (let index = 0; index < files.length; index += 1) { signal.throwIfAborted(); const target = path.join(targetDir, `${index * 5_000}.jpg`); await copyFile(files[index]!, target); copies.push(target); }
-  const frames = await provider.analyze({ mediaPath: copies[0] ?? "", targetDir, signal }); return { frames, files: copies };
+  try {
+    for (const file of files) { signal.throwIfAborted(); const target = path.join(targetDir, `${file.timestampMs}.jpg`); await copyFile(file.path, target); copies.push(target); }
+    const frames = await provider.analyze({ mediaPath: copies[0] ?? "", targetDir, signal }); return { frames, files: copies };
+  } catch (error) { await removeOwnedDirectory(jobDir, targetDir); throw error; }
 }
 
 function connectors(config: AppConfig, environment: Environment, runner: SafeProcessRunner): Partial<Record<SourceKind, SourceConnector>> {
@@ -70,9 +78,9 @@ function connectors(config: AppConfig, environment: Environment, runner: SafePro
   return result;
 }
 
-function pipeline(config: AppConfig, repository: JobRepository, sourceConnectors: Partial<Record<SourceKind, SourceConnector>>): WorkerPipeline {
+function pipeline(config: AppConfig, repository: JobRepository, sourceConnectors: Partial<Record<SourceKind, SourceConnector>>, dependencies: RuntimeDependencies = {}): WorkerPipeline {
   const cache = new CacheManager({ cacheRoot: config.cacheRoot, repository });
-  const output = config.connectors?.obsidian?.enabled === false ? undefined : createObsidianOutputAdapter({ vaultPath: config.obsidian.vaultPath, staging: true });
+  const output = config.connectors?.obsidian?.enabled === false ? undefined : dependencies.outputAdapter ?? createObsidianOutputAdapter({ vaultPath: config.obsidian.vaultPath, staging: true });
   const transcription = lazyClient(config, "transcription"); const vision = lazyClient(config, "vision"); const summary = lazyClient(config, "summary");
   return {
     async acquire({ source, sourceLocator, targetDir, signal }) {
@@ -81,16 +89,26 @@ function pipeline(config: AppConfig, repository: JobRepository, sourceConnectors
     },
     async transcribe({ acquired, targetDir, signal }) {
       if (!acquired.files.length) return { transcript: [] as TranscriptSegment[], files: [] };
-      const prepared = await new MediaProcessor({ signal }).prepare(acquired.files[0]!, targetDir);
-      const selected = transcription(); const transcript = await createTranscriptionProvider(selected as unknown as Parameters<typeof createTranscriptionProvider>[0]).transcribe({ mediaPath: prepared.audioPath, signal });
-      return { transcript, files: [prepared.audioPath, ...prepared.candidates.map((candidate) => candidate.path)] };
+      const ready = path.join(targetDir, ".mscs-transcribe-ready"); await removeOwnedDirectory(targetDir, ready);
+      const prepared = await (dependencies.mediaProcessorFactory?.(signal) ?? new MediaProcessor({ signal })).prepare(acquired.files[0]!, targetDir); const generatedRoot = path.dirname(prepared.audioPath);
+      await rename(generatedRoot, ready);
+      const audioPath = path.join(ready, path.relative(generatedRoot, prepared.audioPath)); const candidates = [];
+      for (let index = 0; index < prepared.candidates.length; index += 1) {
+        const candidate = prepared.candidates[index]!; const current = path.join(ready, path.relative(generatedRoot, candidate.path)); const renamed = path.join(path.dirname(current), `${candidate.timestampMs}-${index}.jpg`); await rename(current, renamed); candidates.push({ ...candidate, path: renamed });
+      }
+      try {
+        const provider = dependencies.transcriptionProvider ?? createTranscriptionProvider(transcription() as unknown as Parameters<typeof createTranscriptionProvider>[0]); const transcript = await provider.transcribe({ mediaPath: audioPath, signal });
+        return { transcript, files: [audioPath, ...candidates.map((candidate) => candidate.path)] };
+      } catch (error) { await removeOwnedDirectory(targetDir, ready); throw error; }
     },
-    async analyze({ targetDir, signal, acquired }) {
+    async analyze({ targetDir, signal, acquired, request }) {
       if (!acquired.files.length) return { frames: [] as FrameEvidence[], files: [] };
-      const files = await frameFiles(targetDir); const selected = vision(); const provider = createVisionProvider(selected as unknown as Parameters<typeof createVisionProvider>[0]); return analyzeFramesWithProvider(files, targetDir, provider, signal);
+      if (request.screenshots.policy === "none" || request.screenshots.maxCount === 0) return { frames: [] as FrameEvidence[], files: [] };
+      const frameDir = path.join(targetDir, ".mscs-transcribe-ready", "frames"); const names = await readdir(frameDir); const candidates = names.map((name) => { const match = /^(\d+)-\d+\.jpg$/i.exec(name); return match ? { path: path.join(frameDir, name), timestampMs: Number(match[1]) } : undefined; }).filter((item): item is { path: string; timestampMs: number } => item !== undefined).sort((a, b) => a.timestampMs - b.timestampMs).slice(0, request.screenshots.maxCount);
+      const provider = dependencies.visionProvider ?? createVisionProvider(vision() as unknown as Parameters<typeof createVisionProvider>[0]); return analyzeFramesWithProvider(candidates, targetDir, provider, signal);
     },
-    async summarize({ source, acquired, transcript, frames, signal }) { const selected = summary(); return createSummaryProvider(selected).summarize({ source, transcript, frames, ...(acquired.text ? { sourceText: acquired.text } : {}), signal }); },
-    async publish({ source, summary: result, transcript, versionHash, signal }) { if (!output) throw new AppError({ code: "OBSIDIAN_DISABLED", retryable: false, publicMessage: "Obsidian publishing is disabled" }); return output.publish({ source, summary: result, signal }, { versionHash, transcriptReference: `${transcript.length} timestamped segments` }); },
+    async summarize({ source, request, acquired, transcript, frames, signal }) { const provider = dependencies.summaryProvider ?? createSummaryProvider(summary()); return provider.summarize({ source, transcript, frames, ...(acquired.text ? { sourceText: acquired.text } : {}), instructions: request.summaryInstructions, signal }); },
+    async publish({ source, request, summary: result, transcript, versionHash, signal }) { if (!output) throw new AppError({ code: "OBSIDIAN_DISABLED", retryable: false, publicMessage: "Obsidian publishing is disabled" }); return output.publish({ source, summary: result, signal }, { versionHash, transcriptReference: `${transcript.length} timestamped segments`, project: request.obsidian.project, tags: request.obsidian.tags }); },
     async cleanup({ jobId, retainedPaths }) { await cache.cleanupJob(jobId, retainedPaths); },
   };
 }
@@ -110,9 +128,9 @@ export async function createMscsRuntime(options: DefaultRuntimeOptions = {}): Pr
   const cwd = path.resolve(options.cwd ?? process.cwd()); const environment = { ...await fileEnvironment(cwd), ...(options.environment ?? process.env) };
   const configuredPath = environment.MSCS_CONFIG_PATH; const configPath = configuredPath ? path.resolve(cwd, configuredPath) : path.join(cwd, "mscs.config.yaml");
   const config = loadConfig(configPath, environment); const database = openDatabase(config); const repository = new JobRepository(database); const runner = new SafeProcessRunner();
-  const sourceConnectors = connectors(config, environment, runner); const digestService = digest(config, repository, runner);
+  const sourceConnectors = { ...connectors(config, environment, runner), ...(options.dependencies?.connectors ?? {}) }; const digestService = digest(config, repository, runner);
   const cache = new CacheManager({ cacheRoot: config.cacheRoot, repository });
   const service = new JobService({ repository, connectors: sourceConnectors, cleanup: { async cleanup(jobId) { const result = await cache.cleanupJob(jobId, []); return { deferredUntil: result.deferredUntil }; } }, ...(digestService ? { digest: digestService } : {}) });
-  const worker = new JobWorker({ repository, cacheRoot: config.cacheRoot, pipeline: pipeline(config, repository, sourceConnectors), workerId: `worker-${process.pid}` });
+  const worker = new JobWorker({ repository, cacheRoot: config.cacheRoot, pipeline: pipeline(config, repository, sourceConnectors, options.dependencies), workerId: options.worker?.workerId ?? `worker-${process.pid}`, ...(options.worker?.retry ? { retry: options.worker.retry } : {}), ...(options.worker?.crashHook ? { crashHook: options.worker.crashHook } : {}), ...(options.worker?.leaseMs ? { leaseMs: options.worker.leaseMs } : {}) });
   return { service, worker, ...(digestService ? { digest: digestService } : {}), close: () => database.close() };
 }

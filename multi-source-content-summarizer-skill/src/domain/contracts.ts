@@ -77,6 +77,8 @@ export interface SummaryResult {
 export interface PublishContext {
   versionHash: string;
   transcriptReference?: string;
+  project?: string;
+  tags?: string[];
 }
 
 export interface PublishReceipt {
@@ -121,6 +123,7 @@ export interface SummaryProvider {
     transcript: TranscriptSegment[];
     frames: FrameEvidence[];
     sourceText?: string;
+    instructions?: string;
     signal: AbortSignal;
   }): Promise<SummaryResult>;
 }

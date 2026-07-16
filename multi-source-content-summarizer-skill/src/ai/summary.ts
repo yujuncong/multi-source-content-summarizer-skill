@@ -61,11 +61,11 @@ export function createSummaryProvider(options: SummaryOptions): SummaryProvider 
     const safeFrames = input.frames.map((frame) => ({ timestampMs: frame.timestampMs, framePath: frame.path, ocrText: frame.ocrText.slice(0, 100), reason: frame.reason.slice(0, 5).map((reason) => reason.slice(0, 60)) }));
     for (const frames of groupsByBudget(safeFrames, contentBudget)) partials.push(await request({ phase: "frame_evidence_chunk", source: identity, frames }, input.signal));
     for (const sourceText of splitText(input.sourceText ?? "", contentBudget)) partials.push(await request({ phase: "source_text_chunk", source: identity, sourceText }, input.signal));
-    if (!partials.length) partials.push(await request({ phase: "empty_source", source: identity }, input.signal));
+    if (!partials.length) partials.push(await request({ phase: "empty_source", source: identity, ...(input.instructions ? { requestedFocus: input.instructions } : {}) }, input.signal));
     let level = partials;
     while (true) {
       const groups = groupsByBudget(level, contentBudget);
-      if (groups.length === 1) { const result = await request({ phase: "merge_complete_note_and_cards", source: identity, partials: groups[0] }, input.signal); validateEvidence(result, input.transcript, input.frames, input.sourceText); return result; }
+      if (groups.length === 1) { const result = await request({ phase: "merge_complete_note_and_cards", source: identity, partials: groups[0], ...(input.instructions ? { requestedFocus: input.instructions } : {}) }, input.signal); validateEvidence(result, input.transcript, input.frames, input.sourceText); return result; }
       const next: SummaryResult[] = [];
       for (const group of groups) next.push(await request({ phase: "merge_partial_summaries", source: identity, partials: group }, input.signal));
       if (next.length >= level.length) throw new AppError({ code: "AI_OUTPUT_TOO_LARGE", retryable: false, publicMessage: "AI partial summaries exceeded the merge budget" });

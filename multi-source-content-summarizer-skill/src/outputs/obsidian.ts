@@ -50,13 +50,18 @@ class ObsidianOutputAdapter implements OutputAdapter {
   async publish(input: Parameters<OutputAdapter["publish"]>[0], context: PublishContext): Promise<PublishReceipt> {
     abort(input.signal);
     const evidence = allEvidence(input);
-    if (evidence.some((item) => item.timestampMs === undefined || !Number.isFinite(item.timestampMs) || item.timestampMs < 0)) throw new AppError({ code: "OBSIDIAN_EVIDENCE_INVALID", retryable: false, publicMessage: "Every Obsidian citation requires a finite, non-negative timestamp" });
+    if (evidence.some((item) => {
+      const timestampValid = item.timestampMs !== undefined && Number.isFinite(item.timestampMs) && item.timestampMs >= 0;
+      const quoteValid = typeof item.sourceQuote === "string" && item.sourceQuote.trim().length > 0;
+      return !timestampValid && !quoteValid;
+    })) throw new AppError({ code: "OBSIDIAN_EVIDENCE_INVALID", retryable: false, publicMessage: "Every Obsidian citation requires a source quote or a finite, non-negative media timestamp" });
     const safeSource = { ...input.source, canonicalUrl: canonicalSourceUrl(input.source.canonicalUrl) };
     if (!context.versionHash || context.versionHash.length > 512 || input.source.contentId.length > 1_024 || input.source.title.length > 4_096) throw new AppError({ code: "OBSIDIAN_CONTENT_INVALID", retryable: false, publicMessage: "Obsidian source metadata is invalid" });
     await this.assertIdentity(this.vault, this.vaultReal, this.vaultIdentity); await this.options.raceHook?.("afterVaultValidation", this.vault); await this.assertIdentity(this.vault, this.vaultReal, this.vaultIdentity);
     const root = this.options.staging ? await this.ensureDirectory(this.vault, "_staging") : this.vault;
-    const sources = await this.ensureDirectory(root, "Sources"); const cardsDir = await this.ensureDirectory(root, "Cards"); const attachments = await this.ensureDirectory(root, "attachments");
-    const layout: PublicationLayout = { root: await this.bindDirectory(root), sources: await this.bindDirectory(sources), cards: await this.bindDirectory(cardsDir), attachments: await this.bindDirectory(attachments) };
+    const projectRoot = context.project ? await this.ensureDirectory(root, safeIdentityPart(context.project)) : root;
+    const sources = await this.ensureDirectory(projectRoot, "Sources"); const cardsDir = await this.ensureDirectory(projectRoot, "Cards"); const attachments = await this.ensureDirectory(projectRoot, "attachments");
+    const layout: PublicationLayout = { root: await this.bindDirectory(projectRoot), sources: await this.bindDirectory(sources), cards: await this.bindDirectory(cardsDir), attachments: await this.bindDirectory(attachments) };
     const sourceStem = `${input.source.kind}-${safeIdentityPart(input.source.contentId)}-${digestText(`${input.source.kind}:${input.source.contentId}`).slice(0, 10)}`;
     const sourceNote = path.join(sources, `${sourceStem}.md`);
     const cardTargetBySlug = new Map(input.summary.cards.map((card) => [safeCardSlug(card.slug), `Cards/${sourceStem}--${card.slug}`]));
@@ -68,16 +73,16 @@ class ObsidianOutputAdapter implements OutputAdapter {
       expectedAttachments.set(copied.target, copied.sourceHash); if (!retainedAttachments.includes(copied.target)) retainedAttachments.push(copied.target);
     }
     const links = supportedBidirectionalLinks(input.summary.cards);
-    const renderContext = { source: safeSource, summary: input.summary, versionHash: context.versionHash, sourceStem, attachmentBySource, cardTargetBySlug, ...(context.transcriptReference ? { transcriptReference: context.transcriptReference } : {}) };
+    const renderContext = { source: safeSource, summary: input.summary, versionHash: context.versionHash, sourceStem, attachmentBySource, cardTargetBySlug, ...(context.transcriptReference ? { transcriptReference: context.transcriptReference } : {}), ...(context.project ? { project: context.project } : {}), ...(context.tags ? { tags: context.tags } : {}) };
     const sourceText = renderSourceNote(renderContext);
     const cardTexts = input.summary.cards.map((card) => renderCardNote(card, renderContext, links.get(card.slug)!));
     const receipt = { sourceNote, cards: cardFiles, retainedAttachments, verified: true } satisfies PublishReceipt;
     const expectedNotes = new Map<string, string>([[sourceNote, digestText(sourceText)], ...cardFiles.map((file, index) => [file, digestText(cardTexts[index]!)] as const)]);
     const existing = await this.readIfRegularText(sourceNote);
-    if (existing && this.frontmatterVersion(existing) === context.versionHash) { await this.options.raceHook?.("beforeVerification", sourceNote); await this.verifyReceipt(receipt, root, layout, expectedNotes, expectedAttachments); return receipt; }
+    if (existing && this.frontmatterVersion(existing) === context.versionHash) { await this.options.raceHook?.("beforeVerification", sourceNote); await this.verifyReceipt(receipt, projectRoot, layout, expectedNotes, expectedAttachments); return receipt; }
     for (let index = 0; index < cardFiles.length; index += 1) await this.atomicWrite(cardFiles[index]!, cardTexts[index]!, cardsDir, input.signal);
     await this.atomicWrite(sourceNote, sourceText, sources, input.signal);
-    await this.options.raceHook?.("beforeVerification", sourceNote); await this.verifyReceipt(receipt, root, layout, expectedNotes, expectedAttachments); return receipt;
+    await this.options.raceHook?.("beforeVerification", sourceNote); await this.verifyReceipt(receipt, projectRoot, layout, expectedNotes, expectedAttachments); return receipt;
   }
 
   private async ensureDirectory(root: string, relative: string): Promise<string> {

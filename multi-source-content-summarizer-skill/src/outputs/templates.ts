@@ -8,6 +8,8 @@ export interface RenderContext {
   attachmentBySource: ReadonlyMap<string, string>;
   cardTargetBySlug: ReadonlyMap<string, string>;
   transcriptReference?: string;
+  project?: string;
+  tags?: string[];
 }
 
 function yaml(value: string): string { return JSON.stringify(value).replaceAll("[", "\\u005b").replaceAll("]", "\\u005d"); }
@@ -22,7 +24,7 @@ export function timestamp(value: number | undefined): string {
   return [hours, minutes, seconds % 60].map((part) => String(part).padStart(2, "0")).join(":");
 }
 function evidenceLine(evidence: EvidenceReference, sourceUrl: string, attachmentBySource: ReadonlyMap<string, string>): string {
-  const parts = [`- ${timestamp(evidence.timestampMs)}`, `来源: <${sourceUrl}>`];
+  const parts = ["-", ...(evidence.timestampMs === undefined ? [] : [timestamp(evidence.timestampMs)]), `来源: <${sourceUrl}>`];
   if (evidence.framePath) { const target = attachmentBySource.get(evidence.framePath); if (target) parts.push(`截图: ![[${target}]]`); }
   if (evidence.sourceQuote) parts.push(`引文: ${safeMarkdown(evidence.sourceQuote)}`);
   return parts.join(" · ");
@@ -36,7 +38,8 @@ export function renderSourceNote(context: RenderContext): string {
   const sections = context.summary.sections.map((section) => `### ${safeMarkdown(section.title)}\n\n${safeMarkdown(section.body)}\n\n${evidenceLines(section.evidence, url, context.attachmentBySource)}`).join("\n\n");
   const screenshots = [...new Set([...context.attachmentBySource.values()])].map((target) => `- ![[${target}]] · 来源: <${url}>`).join("\n") || "- 无";
   const cards = context.summary.cards.map((card) => `- [[${context.cardTargetBySlug.get(card.slug)!}]]`).join("\n") || "- 无";
-  return `---\nplatform: ${yaml(context.source.kind)}\ncontent_id: ${yaml(context.source.contentId)}\nversion_hash: ${yaml(context.versionHash)}\ntitle: ${yaml(context.source.title)}\nsource_url: ${yaml(url)}\n---\n\n# ${safeMarkdown(context.source.title)}\n\n## 完整总结\n\n${safeMarkdown(context.summary.abstract)}\n\n${evidenceLines(context.summary.abstractEvidence, url, context.attachmentBySource)}\n\n## 章节\n\n${sections || "无"}\n\n## 关键截图\n\n${screenshots}\n\n## 行动项\n\n- 待人工确认\n\n## 主题知识卡片\n\n${cards}\n\n## 转录引用\n\n${context.transcriptReference ? safeMarkdown(context.transcriptReference) : "未提供"}\n`;
+  const tags = context.tags?.length ? `\ntags:\n${context.tags.map((tag) => `  - ${yaml(tag)}`).join("\n")}` : "\ntags: []";
+  return `---\nplatform: ${yaml(context.source.kind)}\ncontent_id: ${yaml(context.source.contentId)}\nversion_hash: ${yaml(context.versionHash)}\ntitle: ${yaml(context.source.title)}\nsource_url: ${yaml(url)}\nproject: ${yaml(context.project ?? "Inbox")}${tags}\n---\n\n# ${safeMarkdown(context.source.title)}\n\n## 完整总结\n\n${safeMarkdown(context.summary.abstract)}\n\n${evidenceLines(context.summary.abstractEvidence, url, context.attachmentBySource)}\n\n## 章节\n\n${sections || "无"}\n\n## 关键截图\n\n${screenshots}\n\n## 行动项\n\n- 待人工确认\n\n## 主题知识卡片\n\n${cards}\n\n## 转录引用\n\n${context.transcriptReference ? safeMarkdown(context.transcriptReference) : "未提供"}\n`;
 }
 
 export function renderCardNote(card: KnowledgeCard, context: RenderContext, linkedSlugs: ReadonlySet<string>): string {

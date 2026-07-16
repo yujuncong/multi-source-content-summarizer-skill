@@ -26,7 +26,7 @@ const receiptSchema = z.object({ sourceNote: z.string().min(1).max(32_768), card
 export interface WorkerPipeline {
   acquire(input: { source: SourceDescriptor; sourceLocator: string; targetDir: string; signal: AbortSignal }): Promise<AcquiredSource>;
   transcribe(input: { acquired: AcquiredSource; targetDir: string; signal: AbortSignal }): Promise<{ transcript: TranscriptSegment[]; files: string[] }>;
-  analyze(input: { acquired: AcquiredSource; targetDir: string; signal: AbortSignal }): Promise<{ frames: FrameEvidence[]; files: string[] }>;
+  analyze(input: { acquired: AcquiredSource; request: JobRecord["request"]; targetDir: string; signal: AbortSignal }): Promise<{ frames: FrameEvidence[]; files: string[] }>;
   summarize(input: { source: SourceDescriptor; request: JobRecord["request"]; acquired: AcquiredSource; transcript: TranscriptSegment[]; frames: FrameEvidence[]; signal: AbortSignal }): Promise<SummaryResult>;
   publish(input: { jobId: string; versionHash: string; source: SourceDescriptor; request: JobRecord["request"]; summary: SummaryResult; transcript: TranscriptSegment[]; signal: AbortSignal }): Promise<PublishReceipt>;
   cleanup(input: { jobId: string; retainedPaths: readonly string[]; publishingVerified: boolean; signal: AbortSignal }): Promise<void>;
@@ -105,7 +105,7 @@ export class JobWorker {
     let acquired = await this.loadCheckpoint(id, jobDir, "acquired", acquiredSchema, signal);
     if (ranks[state] >= 2 && !acquired) { state = repository.rewindOwned(id, claimToken, "acquiring").state; }
     if (state === "acquiring") {
-      if (!acquired) { repository.assertOwnership(id, claimToken); acquired = adapterValue(acquiredSchema, await this.options.pipeline.acquire({ source: adapterValue(sourceSchema, claimed.source), sourceLocator: claimed.sourceLocator, targetDir: jobDir, signal })); repository.assertOwnership(id, claimToken); if (acquired.descriptor.kind !== claimed.source.kind || acquired.descriptor.contentId !== claimed.source.contentId || JSON.stringify(acquired.descriptor.version) !== JSON.stringify(claimed.source.version)) throw new AppError({ code: "SOURCE_VERSION_CHANGED", retryable: false, publicMessage: "Source content changed after inspection; create a new job for the new version" }); }
+      if (!acquired) { if (!claimed.sourceLocator) throw new AppError({ code: "LEGACY_SOURCE_LOCATOR_UNRECOVERABLE", retryable: false, publicMessage: "This pre-upgrade job cannot safely reacquire its source; create a new job with the original locator" }); repository.assertOwnership(id, claimToken); acquired = adapterValue(acquiredSchema, await this.options.pipeline.acquire({ source: adapterValue(sourceSchema, claimed.source), sourceLocator: claimed.sourceLocator, targetDir: jobDir, signal })); repository.assertOwnership(id, claimToken); if (acquired.descriptor.kind !== claimed.source.kind || acquired.descriptor.contentId !== claimed.source.contentId || JSON.stringify(acquired.descriptor.version) !== JSON.stringify(claimed.source.version)) throw new AppError({ code: "SOURCE_VERSION_CHANGED", retryable: false, publicMessage: "Source content changed after inspection; create a new job for the new version" }); }
       this.abort(signal); state = (await this.commitCheckpoint(id, claimToken, jobDir, "acquired", "acquiring", "transcribing", acquired, acquired.files, signal)).state;
     }
     if (!acquired) throw new AppError({ code: "CHECKPOINT_MISSING", retryable: false, publicMessage: "Acquisition checkpoint is missing" });
@@ -123,7 +123,7 @@ export class JobWorker {
     let frames = framePayload?.frames;
     if (state === "analyzing") {
       let files: string[] = [];
-      if (!frames) { repository.assertOwnership(id, claimToken); const output = await this.options.pipeline.analyze({ acquired, targetDir: jobDir, signal }); repository.assertOwnership(id, claimToken); if (Array.isArray(output)) frames = adapterValue(frameSchema, output); else { frames = adapterValue(frameSchema, output.frames); files = output.files; } }
+      if (!frames) { repository.assertOwnership(id, claimToken); const output = await this.options.pipeline.analyze({ acquired, request: claimed.request, targetDir: jobDir, signal }); repository.assertOwnership(id, claimToken); if (Array.isArray(output)) frames = adapterValue(frameSchema, output); else { frames = adapterValue(frameSchema, output.frames); files = output.files; } }
       files = [...new Set([...files, ...frames.map((frame) => frame.path)])];
       this.abort(signal); state = (await this.commitCheckpoint(id, claimToken, jobDir, "frames", "analyzing", "summarizing", { frames }, files, signal)).state;
     }

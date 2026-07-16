@@ -95,7 +95,7 @@ export function createSystemDoctorProbes(dependencies: SystemProbeDependencies =
       try {
         await withAbortTimeout(
           (signal) => runExec(binary, args, { ...options, signal }),
-          { signal: parentSignal, timeoutMs },
+          { signal: parentSignal, timeoutMs: Math.max(1_000, timeoutMs) },
         );
         return { ok: true, verified: true };
       } catch {
@@ -308,10 +308,10 @@ export async function runDoctor(
     entries.push(safeEntry(`model:${capability}`, Boolean(capabilityKey), (signal) => probes.model(selection, capability, { bearerToken: capabilityKey }, signal), REMEDIATION.openai, timeoutMs));
   }
   for (const binary of ["ffmpeg", "ffprobe", "yt-dlp", "tesseract"] as const) {
-    const mediaEnabled = config.connectors?.baidu?.enabled === true || config.connectors?.bilibili?.enabled === true;
+    const mediaEnabled = true;
     const enabled = ((binary === "ffmpeg" || binary === "ffprobe") && mediaEnabled) || (binary === "yt-dlp" && config.connectors?.bilibili?.enabled === true);
     const versionArgs = binary === "ffmpeg" || binary === "ffprobe" ? ["-version"] : ["--version"];
-    entries.push(safeEntry(`binary:${binary}`, enabled, (signal) => probes.binary(binary, versionArgs, { shell: false }, signal), REMEDIATION.binaries, timeoutMs));
+    entries.push(safeEntry(`binary:${binary}`, enabled, (signal) => probes.binary(binary, versionArgs, { shell: false }, signal), REMEDIATION.binaries, Math.max(1_000, timeoutMs)));
   }
   for (const service of ["baidu", "x"] as const) {
     const enabled = config.connectors?.[service]?.enabled === true;

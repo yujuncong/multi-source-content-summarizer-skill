@@ -1,16 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { CacheManager } from "../../src/cache/manager.js";
-import { openDatabase } from "../../src/db/database.js";
-import type { FrameEvidence, SummaryResult, TranscriptSegment } from "../../src/domain/contracts.js";
-import { JobRepository } from "../../src/jobs/repository.js";
-import { JobService } from "../../src/jobs/service.js";
-import { JobWorker, type WorkerPipeline } from "../../src/jobs/worker.js";
-import { MediaProcessor } from "../../src/media/process.js";
-import { createObsidianOutputAdapter } from "../../src/outputs/obsidian.js";
+import type { SummaryResult, VisionProvider } from "../../src/domain/contracts.js";
+import type { DefaultRuntimeOptions } from "../../src/runtime/default.js";
+import { createMscsRuntime } from "../../src/runtime/default.js";
 import { LocalFileConnector } from "../../src/sources/local/connector.js";
 
 export const ffmpegAvailable = spawnSync("ffmpeg", ["-version"], { stdio: "ignore", windowsHide: true }).status === 0
@@ -18,7 +13,7 @@ export const ffmpegAvailable = spawnSync("ffmpeg", ["-version"], { stdio: "ignor
 
 export function generateSyntheticVideo(target: string): void {
   const inputs = ["#9b2226", "#005f73", "#ca6702", "#0a9396"].flatMap((color) => ["-f", "lavfi", "-i", `color=c=${color}:s=640x360:d=5`]);
-  const font = [process.env.WINDIR ? path.join(process.env.WINDIR, "Fonts", "arial.ttf") : "", process.env.SystemRoot ? path.join(process.env.SystemRoot, "Fonts", "arial.ttf") : "", "C:\\Windows\\Fonts\\arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"].find((candidate) => candidate && existsSync(candidate));
+  const font = [process.env.WINDIR ? path.join(process.env.WINDIR, "Fonts", "arial.ttf") : "", process.env.SystemRoot ? path.join(process.env.SystemRoot, "Fonts", "arial.ttf") : "", "C:\\Windows\\Fonts\\arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"].find((candidate) => candidate && existsSync(candidate));
   if (!font) throw new Error("No test font is available for the synthetic captions");
   const ffmpegFont = font.replaceAll("\\", "/").replace(/^([A-Za-z]):/, "$1\\:").replaceAll("'", "\\'");
   const captions = ["Collect", "Verify", "Connect", "Deliver"].map((text, index) => `[${index}:v]drawtext=fontfile='${ffmpegFont}':text='${text}':fontcolor=white:fontsize=52:x=(w-text_w)/2:y=(h-text_h)/2[v${index}]`).join(";");
@@ -26,35 +21,16 @@ export function generateSyntheticVideo(target: string): void {
   if (result.status !== 0) throw new Error(`FFmpeg synthetic fixture failed: ${result.stderr.slice(-1000)}`);
 }
 
-export function e2eFixture() {
+export async function e2eFixture(worker: DefaultRuntimeOptions["worker"] = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "mscs-e2e-")); const cacheRoot = path.join(root, "cache"); const vault = path.join(root, "vault"); mkdirSync(cacheRoot); mkdirSync(vault);
   const sourcePath = path.join(root, "synthetic-20s.mp4"); generateSyntheticVideo(sourcePath);
-  const database = openDatabase(path.join(root, "jobs.sqlite")); const repository = new JobRepository(database); const connector = new LocalFileConnector(); const output = createObsidianOutputAdapter({ vaultPath: vault }); const cache = new CacheManager({ cacheRoot, repository }); const calls: string[] = [];
-  const transcript: TranscriptSegment[] = [
-    { startMs: 0, endMs: 4_999, text: "Collect authorized source material." },
-    { startMs: 5_000, endMs: 9_999, text: "Verify claims against timestamped evidence." },
-    { startMs: 10_000, endMs: 14_999, text: "Connect topic cards with bidirectional links." },
-    { startMs: 15_000, endMs: 19_999, text: "Deliver the next morning digest." },
-  ];
-  const pipeline: WorkerPipeline = {
-    async acquire({ sourceLocator, targetDir, signal }) { calls.push("acquire"); return connector.acquire({ source: sourceLocator, signal }, targetDir); },
-    async transcribe() { calls.push("transcribe"); return { transcript, files: [] }; },
-    async analyze({ acquired, targetDir, signal }) {
-      calls.push("analyze"); const prepared = await new MediaProcessor({ signal, annotateCandidate: false }).prepare(acquired.files[0]!, targetDir);
-      const frames: FrameEvidence[] = prepared.candidates.slice(0, 3).map((frame) => ({ timestampMs: frame.timestampMs, path: frame.path, score: 1, ocrText: "synthetic caption", reason: ["synthetic scene change"] }));
-      if (!frames.length) throw new Error("Synthetic fixture produced no frames"); return { frames, files: [prepared.audioPath, ...prepared.candidates.map((frame) => frame.path)] };
-    },
-    async summarize({ frames }) {
-      calls.push("summarize"); const evidence = [{ timestampMs: frames[0]!.timestampMs, framePath: frames[0]!.path }];
-      return { abstract: "A four-stage workflow collects, verifies, connects, and delivers summarized knowledge.", abstractEvidence: evidence, sections: [{ title: "Workflow", body: "Use authorized inputs, retain evidence, and deliver on schedule.", evidence }], cards: [
-        { slug: "evidence-first", title: "Evidence First", summary: "Keep timestamped evidence.", body: "Verify generated claims against retained evidence.", links: ["linked-knowledge"], provenance: "extracted", evidence },
-        { slug: "linked-knowledge", title: "Linked Knowledge", summary: "Connect related cards.", body: "Use bidirectional topic links for navigation.", links: [], provenance: "inferred", evidence },
-      ] } satisfies SummaryResult;
-    },
-    async publish({ source, summary, transcript: segments, versionHash, signal }) { calls.push("publish"); return output.publish({ source, summary, signal }, { versionHash, transcriptReference: `${segments.length} deterministic timestamped segments` }); },
-    async cleanup({ jobId, retainedPaths }) { calls.push("cleanup"); await cache.cleanupJob(jobId, retainedPaths); },
-  };
-  const service = new JobService({ repository, connectors: { local: connector }, cleanup: { async cleanup(jobId) { const result = await cache.cleanupJob(jobId, []); return { deferredUntil: result.deferredUntil }; } } });
+  writeFileSync(path.join(root, "mscs.config.yaml"), [`cacheRoot: ${JSON.stringify(cacheRoot)}`, "obsidian:", `  vaultPath: ${JSON.stringify(vault)}`, "models:", "  transcription: { provider: openai, model: deterministic }", "  vision: { provider: openai, model: deterministic }", "  summary: { provider: openai, model: deterministic }", "connectors:", "  obsidian: { enabled: true }", "  feishu: { enabled: false }", ""].join("\n"));
+  const calls: string[] = [];
+  const transcriptionProvider = { async transcribe() { calls.push("transcribe"); return [{ startMs: 0, endMs: 19_999, text: "Collect, verify, connect, and deliver knowledge." }]; } };
+  const visionProvider: VisionProvider = { async analyze({ targetDir }) { const names = (await (await import("node:fs/promises")).readdir(targetDir)).sort(); calls.push(`analyze:${names.length}`); return names.map((name) => ({ timestampMs: Number.parseInt(name), path: path.join(targetDir, name), score: 1, ocrText: "synthetic caption", reason: ["synthetic scene change"] })); } };
+  const summaryProvider = { async summarize({ frames, instructions }: Parameters<NonNullable<DefaultRuntimeOptions["dependencies"]>["summaryProvider"]["summarize"]>[0]) { calls.push(`summarize:${instructions}`); const evidence = [{ timestampMs: frames[0]!.timestampMs, framePath: frames[0]!.path }]; return { abstract: "A four-stage workflow collects, verifies, connects, and delivers summarized knowledge.", abstractEvidence: evidence, sections: [{ title: "Workflow", body: "Use authorized inputs, retain evidence, and deliver on schedule.", evidence }], cards: [{ slug: "evidence-first", title: "Evidence First", summary: "Keep timestamped evidence.", body: "Verify generated claims against retained evidence.", links: ["linked-knowledge"], provenance: "extracted", evidence }, { slug: "linked-knowledge", title: "Linked Knowledge", summary: "Connect related cards.", body: "Use bidirectional topic links for navigation.", links: [], provenance: "inferred", evidence }] } satisfies SummaryResult; } };
+  const local = new LocalFileConnector(); const dependencies = { transcriptionProvider, visionProvider, summaryProvider, connectors: { local: { async inspect(input: Parameters<LocalFileConnector["inspect"]>[0]) { calls.push("inspect"); return local.inspect(input); }, async acquire(input: Parameters<LocalFileConnector["acquire"]>[0], targetDir: string) { calls.push("acquire"); return local.acquire(input, targetDir); } } } };
+  const runtime = await createMscsRuntime({ cwd: root, environment: {}, dependencies, worker: { workerId: "e2e-worker", retry: { maxAttempts: 2, baseDelayMs: 1 }, ...worker } });
   const request = { summaryInstructions: "Create a complete summary and linked cards", obsidian: { project: "Inbox", tags: ["e2e"] }, screenshots: { policy: "key" as const, maxCount: 3 } };
-  return { root, cacheRoot, vault, sourcePath, database, repository, connector, pipeline, service, request, calls, worker: () => new JobWorker({ repository, cacheRoot, pipeline, workerId: "e2e-worker", retry: { maxAttempts: 2, baseDelayMs: 1 } }) };
+  return { root, cacheRoot, vault, sourcePath, runtime, dependencies, request, calls };
 }

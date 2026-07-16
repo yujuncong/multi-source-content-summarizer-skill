@@ -7,6 +7,18 @@ import { describe, expect, it } from "vitest";
 import { LocalFileConnector } from "../../src/sources/local/connector.js";
 
 describe("LocalFileConnector", () => {
+  it("enforces a bounded local-file policy before hashing", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "mscs-local-limit-")); const source = path.join(root, "large.mp4"); writeFileSync(source, Buffer.alloc(32));
+    const connector = new LocalFileConnector({ maxFileSizeBytes: 16 });
+    await expect(connector.inspect({ source, signal: new AbortController().signal })).rejects.toMatchObject({ code: "LOCAL_FILE_TOO_LARGE" });
+  });
+
+  it("aborts streaming inspection without returning a partial identity", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "mscs-local-abort-")); const source = path.join(root, "lesson.mp4"); writeFileSync(source, Buffer.alloc(2 * 1024 * 1024));
+    const controller = new AbortController(); controller.abort(new Error("stop"));
+    await expect(new LocalFileConnector().inspect({ source, signal: controller.signal })).rejects.toMatchObject({ code: "LOCAL_ABORTED" });
+  });
+
   it("inspects and copies an explicitly selected regular video into the private job directory", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "mscs-local-")); const source = path.join(root, "lesson.mp4"); const target = path.join(root, "job"); mkdirSync(target); writeFileSync(source, "video-bytes");
     const connector = new LocalFileConnector(); const signal = new AbortController().signal;
