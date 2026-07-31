@@ -17,7 +17,7 @@ import type {
 import { AppError } from "../../src/domain/errors.js";
 import { JobRepository } from "../../src/jobs/repository.js";
 import { runWorkerLoop } from "../../src/jobs/worker-loop.js";
-import { JobWorker, streamFileIntegrity, type WorkerPipeline } from "../../src/jobs/worker.js";
+import { computePublishVersionHash, JobWorker, streamFileIntegrity, type WorkerPipeline } from "../../src/jobs/worker.js";
 
 const databases: ReturnType<typeof openDatabase>[] = [];
 
@@ -70,6 +70,26 @@ function fixture(overrides: Partial<WorkerPipeline> = {}) {
 }
 
 describe("JobWorker", () => {
+  it("includes every trusted evidence locator field in the deterministic publish hash", () => {
+    const request = { summaryInstructions: "summarize", obsidian: { project: "Inbox", tags: [] }, screenshots: { policy: "none" as const, maxCount: 0 } };
+    const source: SourceDescriptor = { kind: "web", contentId: "one", title: "One", canProcess: true, media: "text" };
+    const reference = { evidenceId: `ev_${"a".repeat(32)}`, pageNumber: 1, blockId: "p1", timestampMs: 100, endTimestampMs: 200, speaker: "SPEAKER_01" };
+    const input = { requestVersion: "request-v1", source, request, transcript: [] as TranscriptSegment[], frames: [] as FrameEvidence[], summary: { abstract: "summary", abstractEvidence: [reference], sections: [], cards: [] } satisfies SummaryResult };
+    const first = computePublishVersionHash(input);
+
+    expect(computePublishVersionHash(input)).toBe(first);
+    for (const changed of [
+      { evidenceId: `ev_${"b".repeat(32)}` },
+      { pageNumber: 2 },
+      { blockId: "p2" },
+      { timestampMs: 101 },
+      { endTimestampMs: 201 },
+      { speaker: "SPEAKER_02" },
+    ]) {
+      expect(computePublishVersionHash({ ...input, summary: { ...input.summary, abstractEvidence: [{ ...reference, ...changed }] } })).not.toBe(first);
+    }
+  });
+
   it("terminally fails a legacy post-acquisition job only when its checkpoint is missing and locator cannot be recovered", async () => {
     const value = fixture(); value.database.prepare("UPDATE jobs SET state = 'transcribing', checkpoint_state = 'transcribing', source_locator = '' WHERE id = ?").run(value.job.id);
     await expect(value.worker.runOnce(new AbortController().signal)).rejects.toMatchObject({ code: "LEGACY_SOURCE_LOCATOR_UNRECOVERABLE", retryable: false });
@@ -100,6 +120,140 @@ describe("JobWorker", () => {
 
     expect(value.calls).toEqual(["analyze", "summarize", "publish", "cleanup"]);
     expect(value.repository.get(value.job.id)?.state).toBe("completed");
+  });
+
+  it("restores word timing, document structure, and evidence IDs after a summary checkpoint", async () => {
+    const evidenceId = `ev_${"a".repeat(32)}`;
+    const richTranscript: TranscriptSegment[] = [
+      {
+        startMs: 0,
+        endMs: 1_000,
+        text: "hello evidence",
+        speaker: "SPEAKER_01",
+        alignment: "native",
+        language: "en",
+        confidence: 0.95,
+        words: [
+          {
+            startMs: 100,
+            endMs: 500,
+            text: "hello",
+            speaker: "SPEAKER_01",
+            confidence: 0.9,
+          },
+        ],
+      },
+    ];
+    const richSummary: SummaryResult = {
+      abstract: "summary",
+      abstractEvidence: [
+        {
+          evidenceId,
+          pageNumber: 1,
+          blockId: "pdf-p1-b1",
+          sourceQuote: "hello evidence",
+        },
+      ],
+      sections: [
+        {
+          title: "Evidence",
+          body: "Grounded",
+          evidence: [
+            {
+              evidenceId,
+              timestampMs: 100,
+              endTimestampMs: 500,
+              speaker: "SPEAKER_01",
+            },
+          ],
+        },
+      ],
+      cards: [],
+      processingNotes: [
+        { code: "OCR_OPTIONAL", message: "OCR was unavailable", severity: "warning" },
+      ],
+    };
+    const summarize = vi.fn(async () => richSummary);
+    const publish = vi.fn(async ({ summary }: { summary: SummaryResult }) => {
+      expect(summary).toEqual(richSummary);
+      return { sourceNote: "note.md", cards: [], retainedAttachments: [], verified: true };
+    });
+    const value = fixture({
+      acquire: async ({ source, targetDir }) => {
+        const document = path.join(targetDir, "note.pdf");
+        writeFileSync(document, "pdf");
+        return {
+          descriptor: source,
+          files: [document],
+          artifacts: [
+            {
+              kind: "document",
+              path: document,
+              format: "pdf",
+              provenance: "original",
+              structure: {
+                format: "pdf",
+                text: "hello evidence",
+                blocks: [
+                  {
+                    blockId: "pdf-p1-b1",
+                    kind: "paragraph",
+                    pageNumber: 1,
+                    bbox: [0.1, 0.2, 0.8, 0.4],
+                    text: "hello evidence",
+                  },
+                ],
+                degraded: [],
+              },
+            },
+          ],
+        };
+      },
+      transcribe: async () => ({ transcript: richTranscript, files: [] }),
+      summarize,
+      publish: publish as never,
+    });
+    let crashed = false;
+    const firstWorker = new JobWorker({
+      repository: value.repository,
+      cacheRoot: value.cacheRoot,
+      pipeline: value.pipeline,
+      workerId: "summary-checkpoint-first",
+      retry: { maxAttempts: 2, baseDelayMs: 1 },
+      crashHook(phase, stage) {
+        if (!crashed && phase === "afterStageCommit" && stage === "summary") {
+          crashed = true;
+          throw new AppError({
+            code: "SIMULATED_CRASH",
+            retryable: true,
+            publicMessage: "simulated crash",
+          });
+        }
+      },
+    });
+
+    await expect(firstWorker.runOnce(new AbortController().signal)).rejects.toMatchObject({
+      code: "SIMULATED_CRASH",
+    });
+    value.repository.retry(value.job.id);
+    const secondWorker = new JobWorker({
+      repository: value.repository,
+      cacheRoot: value.cacheRoot,
+      pipeline: value.pipeline,
+      workerId: "summary-checkpoint-second",
+    });
+    const resumed = await secondWorker.runOnce(new AbortController().signal);
+
+    expect(resumed?.state).toBe("completed");
+    expect(summarize).toHaveBeenCalledTimes(1);
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(publish.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({
+        summary: expect.objectContaining({
+          abstractEvidence: [expect.objectContaining({ evidenceId })],
+        }),
+      }),
+    );
   });
 
   it("detects a tampered checkpoint marker and safely redoes that stage without reacquiring", async () => {
