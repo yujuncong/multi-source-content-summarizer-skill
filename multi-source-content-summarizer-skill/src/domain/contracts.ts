@@ -226,6 +226,7 @@ export interface SummaryProvider {
     source: SourceDescriptor;
     transcript: TranscriptSegment[];
     frames: FrameEvidence[];
+    evidence?: EvidenceBundle;
     sourceText?: string;
     instructions?: string;
     signal: AbortSignal;

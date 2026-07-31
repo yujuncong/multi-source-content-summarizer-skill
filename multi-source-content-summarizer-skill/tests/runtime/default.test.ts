@@ -66,16 +66,16 @@ describe("turnkey runtime", () => {
   it("runs quoted web content through injected provider boundaries and consumes per-job instructions and Obsidian routing", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "mscs-runtime-web-")); const cacheRoot = path.join(root, "cache"); const vaultPath = path.join(root, "vault"); mkdirSync(cacheRoot); mkdirSync(vaultPath);
     writeFileSync(path.join(root, "mscs.config.yaml"), [`cacheRoot: ${JSON.stringify(cacheRoot)}`, "obsidian:", `  vaultPath: ${JSON.stringify(vaultPath)}`, "models:", "  transcription: { provider: openai, model: t }", "  vision: { provider: openai, model: v }", "  summary: { provider: openai, model: s }", "connectors:", "  obsidian: { enabled: true }", ""].join("\n"));
-    const quoted = "A durable exact quote"; let instructions = "";
+    const quoted = "A durable exact quote"; let instructions = ""; let receivedEvidence = false;
     const descriptor = { kind: "web" as const, contentId: "article", title: "Article", canonicalUrl: "https://example.com/article", canProcess: true, media: "text" as const };
     const { createMscsRuntime } = await import("../../src/runtime/default.js");
     const runtime = await createMscsRuntime({ cwd: root, environment: {}, dependencies: {
       connectors: { web: { async inspect() { return descriptor; }, async acquire() { return { descriptor, files: [], text: quoted, artifacts: [{ kind: "text" as const, text: quoted, provenance: "web" as const }] }; } } },
-      summaryProvider: { async summarize(input) { instructions = input.instructions ?? ""; const evidence = [{ sourceQuote: quoted }]; return { abstract: "Web summary", abstractEvidence: evidence, sections: [], cards: [] }; } },
+      summaryProvider: { async summarize(input) { instructions = input.instructions ?? ""; receivedEvidence = input.evidence?.items.some((item) => item.text === quoted) ?? false; expect(JSON.stringify(input.evidence)).not.toMatch(/[A-Za-z]:\\/); const evidence = [{ sourceQuote: quoted }]; return { abstract: "Web summary", abstractEvidence: evidence, sections: [], cards: [] }; } },
     } });
     const request = { summaryInstructions: "Focus on durable decisions", obsidian: { project: "Research", tags: ["web", "evidence"] }, screenshots: { policy: "none" as const, maxCount: 0 } };
     const job = await runtime.service.create("web", "https://example.com/article", request, new AbortController().signal); await runtime.worker.runOnce(new AbortController().signal);
-    expect(runtime.service.get(job.id)).toMatchObject({ state: "completed" }); expect(instructions).toBe(request.summaryInstructions);
+    expect(runtime.service.get(job.id)).toMatchObject({ state: "completed" }); expect(instructions).toBe(request.summaryInstructions); expect(receivedEvidence).toBe(true);
     const sources = path.join(vaultPath, "_staging", "Research", "Sources"); const sourceNote = path.join(sources, readdirSync(sources).find((name) => name.endsWith(".md"))!);
     const note = readFileSync(sourceNote, "utf8"); expect(note).toContain("tags:"); expect(note).toContain("evidence"); expect(note).toContain(quoted); runtime.close();
   });
