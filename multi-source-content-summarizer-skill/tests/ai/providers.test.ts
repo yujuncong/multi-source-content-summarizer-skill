@@ -43,9 +43,92 @@ describe("AI providers", () => {
     const provider = createTranscriptionProvider({ client: { audio: { transcriptions: { create } } }, model: "speech-model", maxChunkBytes: 48 });
     const result = await provider.transcribe({ mediaPath, signal: new AbortController().signal });
     expect(create).toHaveBeenCalledTimes(2);
-    expect(create.mock.calls[0]?.[0]).toMatchObject({ model: "speech-model", response_format: "verbose_json", timestamp_granularities: ["segment"] });
+    expect(create.mock.calls[0]?.[0]).toMatchObject({ model: "speech-model", response_format: "verbose_json", timestamp_granularities: ["segment", "word"] });
     expect(create.mock.calls[0]?.[0].file).toBeInstanceOf(File);
-    expect(result).toEqual([{ startMs: 0, endMs: 1000, text: "one" }, { startMs: 1000, endMs: 1500, text: "two" }]);
+    expect(result).toEqual([
+      { startMs: 0, endMs: 1000, text: "one", alignment: "unavailable" },
+      { startMs: 1000, endMs: 1500, text: "two", alignment: "unavailable" },
+    ]);
+  });
+
+  it("offsets word timestamps across chunks and anonymizes provider speaker labels", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "mscs-word-time-"));
+    const mediaPath = path.join(dir, "clip.wav");
+    const wav = Buffer.alloc(52); wav.write("RIFF", 0); wav.writeUInt32LE(44, 4); wav.write("WAVEfmt ", 8); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22); wav.writeUInt32LE(16_000, 24); wav.writeUInt32LE(32_000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write("data", 36); wav.writeUInt32LE(8, 40);
+    await writeFile(mediaPath, wav);
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce({
+        duration: 2,
+        segments: [{ start: 0, end: 2, text: "first" }],
+        words: [{ start: 0.5, end: 1, word: "first", probability: 0.9 }],
+      })
+      .mockResolvedValueOnce({
+        duration: 2,
+        segments: [{ start: 0, end: 2, text: "second", speaker: "speaker-7" }],
+        words: [{ start: 0.25, end: 1, word: "second" }],
+      });
+    const provider = createTranscriptionProvider({
+      client: { audio: { transcriptions: { create } } },
+      model: "speech-model",
+      maxChunkBytes: 48,
+    });
+
+    const result = await provider.transcribe({
+      mediaPath,
+      signal: new AbortController().signal,
+    });
+
+    expect(result[0]).toMatchObject({
+      alignment: "native",
+      words: [{ startMs: 500, endMs: 1000, text: "first", confidence: 0.9 }],
+    });
+    expect(result[1]).toMatchObject({
+      startMs: 2_000,
+      endMs: 4_000,
+      speaker: "SPEAKER_01",
+      alignment: "native",
+      words: [{ startMs: 2_250, endMs: 3_000, text: "second" }],
+    });
+  });
+
+  it("keeps valid segment timing when words are absent or malformed", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "mscs-segment-only-"));
+    const mediaPath = path.join(dir, "clip.bin");
+    await writeFile(mediaPath, "audio");
+    const create = vi.fn().mockResolvedValue({
+      segments: [{ start: 0, end: 1, text: "segment only" }],
+      words: [{ start: 0, end: -1, word: "broken" }],
+    });
+
+    const result = await createTranscriptionProvider({
+      client: { audio: { transcriptions: { create } } },
+      model: "speech-model",
+    }).transcribe({ mediaPath, signal: new AbortController().signal });
+
+    expect(result).toEqual([
+      expect.objectContaining({ alignment: "unavailable", text: "segment only" }),
+    ]);
+  });
+
+  it("retries once with segment granularity only when word granularity is unsupported", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "mscs-word-fallback-"));
+    const mediaPath = path.join(dir, "clip.bin");
+    await writeFile(mediaPath, "audio");
+    const create = vi
+      .fn()
+      .mockRejectedValueOnce({ status: 400 })
+      .mockResolvedValueOnce({ segments: [{ start: 0, end: 1, text: "fallback" }] });
+
+    const result = await createTranscriptionProvider({
+      client: { audio: { transcriptions: { create } } },
+      model: "speech-model",
+    }).transcribe({ mediaPath, signal: new AbortController().signal });
+
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[0]?.[0].timestamp_granularities).toEqual(["segment", "word"]);
+    expect(create.mock.calls[1]?.[0].timestamp_granularities).toEqual(["segment"]);
+    expect(result[0]).toMatchObject({ text: "fallback", alignment: "unavailable" });
   });
 
   it("keeps every bounded WAV upload independently decodable", async () => {
