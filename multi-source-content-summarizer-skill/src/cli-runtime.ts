@@ -135,6 +135,7 @@ export async function writeSetupFiles(result: SetupResult, cwd: string): Promise
     cacheRoot: preserved.cacheRoot ?? path.join(cwd, ".mscs-cache"),
     obsidian: preserved.obsidian ?? { vaultPath: configuredVault },
     models: result.models,
+    processing: result.processing,
     connectors: result.connectors,
   });
   const envText = mergeEnvironment(await readOptional(envPath), result.secrets);

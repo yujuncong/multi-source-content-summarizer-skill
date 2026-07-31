@@ -32,6 +32,23 @@ describe("runSetup", () => {
     expect(io.questions.join("\n")).not.toMatch(/Baidu.*(secret|token)|X bearer|Bilibili.*cookie|Feishu.*secret/i);
   });
 
+  it("uses the safe processing profile and explains blocked external providers", async () => {
+    const io = new ScriptedPromptIo([
+      "openai", "no", "t", "openai", "no", "v", "openai", "no", "s",
+      "yes", "shared-ai", "no", "no", "no", "no", "no",
+    ]);
+
+    const result = await runSetup(io, fakeProbes());
+
+    io.assertExhausted();
+    expect(result.processing).toEqual({
+      documents: { provider: "builtin", complexLayoutFallback: "disabled", imageOcr: "optional" },
+      transcription: { wordTimestamps: "optional", diarization: "disabled" },
+    });
+    expect(io.notices.join("\n")).toMatch(/Docling.*WhisperX.*security policy/i);
+    expect(io.questions.join("\n")).not.toMatch(/install.*(?:Docling|WhisperX)/i);
+  });
+
   it("selects, discovers, manually overrides, and probes all three model modalities", async () => {
     const io = new ScriptedPromptIo([
       "openai", "yes", "discovered-transcription",

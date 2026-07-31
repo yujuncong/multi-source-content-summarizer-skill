@@ -5,6 +5,7 @@ export const DEFAULT_OPERATION_TIMEOUT_MS = 10_000;
 
 export interface PromptIo {
   readonly questions?: readonly string[];
+  inform?(message: string): void | Promise<void>;
   ask(question: string, signal: AbortSignal): Promise<string>;
   askSecret(question: string, signal: AbortSignal): Promise<string>;
 }
@@ -42,6 +43,7 @@ export async function withAbortTimeout<T>(
 
 export class ScriptedPromptIo implements PromptIo {
   readonly questions: string[] = [];
+  readonly notices: string[] = [];
   readonly #answers: string[];
 
   constructor(answers: readonly string[]) {
@@ -54,6 +56,10 @@ export class ScriptedPromptIo implements PromptIo {
 
   assertExhausted(): void {
     if (this.remainingAnswers !== 0) throw new Error(`${this.remainingAnswers} unused scripted answers`);
+  }
+
+  inform(message: string): void {
+    this.notices.push(message);
   }
 
   async ask(question: string, signal: AbortSignal): Promise<string> {
@@ -115,6 +121,10 @@ export class ReadlinePromptIo implements PromptIo {
 
   ask(question: string, signal: AbortSignal): Promise<string> {
     return this.#readline.question(`${question}: `, { signal });
+  }
+
+  inform(message: string): void {
+    this.#output.write(`${message}\n`);
   }
 
   async askSecret(question: string, signal: AbortSignal): Promise<string> {

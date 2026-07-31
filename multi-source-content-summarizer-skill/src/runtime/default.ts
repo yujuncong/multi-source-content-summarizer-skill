@@ -106,7 +106,7 @@ function pipeline(config: AppConfig, repository: JobRepository, sourceConnectors
       }
       try {
         if (subtitleTranscript) return { transcript: subtitleTranscript, files: [audioPath, ...candidates.map((candidate) => candidate.path)] };
-        const provider = dependencies.transcriptionProvider ?? createTranscriptionProvider(transcription() as unknown as Parameters<typeof createTranscriptionProvider>[0]); const transcript = await provider.transcribe({ mediaPath: audioPath, signal });
+        const provider = dependencies.transcriptionProvider ?? createTranscriptionProvider({ ...(transcription() as unknown as Parameters<typeof createTranscriptionProvider>[0]), wordTimestamps: config.processing.transcription.wordTimestamps !== "disabled" }); const transcript = await provider.transcribe({ mediaPath: audioPath, signal });
         return { transcript, files: [audioPath, ...candidates.map((candidate) => candidate.path)] };
       } catch (error) { await removeOwnedDirectory(targetDir, ready); throw error; }
     },
@@ -133,7 +133,7 @@ function pipeline(config: AppConfig, repository: JobRepository, sourceConnectors
         transcript,
         frames,
         signal,
-        ...(hasImageDocument
+        ...(hasImageDocument && config.processing.documents.imageOcr !== "disabled"
           ? { ocrEngine: dependencies.documentOcrEngine ?? createTesseractCliOcrEngine() }
           : {}),
       });
