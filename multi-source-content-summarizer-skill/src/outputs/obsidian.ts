@@ -32,6 +32,32 @@ function canonicalSourceUrl(value: string | undefined): string {
   catch (cause) { throw new AppError({ code: "OBSIDIAN_CONTENT_INVALID", retryable: false, publicMessage: "A safe canonical HTTP source URL is required for citations", cause }); }
 }
 
+function invalidEvidence(): never {
+  throw new AppError({ code: "OBSIDIAN_EVIDENCE_INVALID", retryable: false, publicMessage: "Obsidian citation evidence is invalid" });
+}
+
+function validateEvidenceReference(item: EvidenceReference): void {
+  if (item.evidenceId !== undefined && !/^ev_[a-f0-9]{32}$/.test(item.evidenceId)) invalidEvidence();
+  if (item.timestampMs !== undefined && (!Number.isInteger(item.timestampMs) || item.timestampMs < 0)) invalidEvidence();
+  if (item.endTimestampMs !== undefined && (item.timestampMs === undefined || !Number.isInteger(item.endTimestampMs) || item.endTimestampMs < item.timestampMs)) invalidEvidence();
+  if (item.speaker !== undefined && (item.timestampMs === undefined || !/^SPEAKER_\d{2,4}$/.test(item.speaker))) invalidEvidence();
+  if (item.pageNumber !== undefined && (!Number.isInteger(item.pageNumber) || item.pageNumber < 1)) invalidEvidence();
+  if (item.blockId !== undefined && (!item.blockId.trim() || item.blockId.length > 1_024 || /[\u0000\r\n]/.test(item.blockId))) invalidEvidence();
+  if (item.sourceQuote !== undefined && (!item.sourceQuote.trim() || item.sourceQuote.length > 100_000)) invalidEvidence();
+  if (item.framePath !== undefined && (!item.framePath.trim() || item.framePath.length > 32_768 || !path.isAbsolute(item.framePath))) invalidEvidence();
+  const hasLocation = item.timestampMs !== undefined || item.pageNumber !== undefined || item.blockId !== undefined;
+  const hasQuote = item.sourceQuote !== undefined;
+  if (!hasLocation && !hasQuote) invalidEvidence();
+}
+
+function validateProcessingNotes(notes: Parameters<OutputAdapter["publish"]>[0]["summary"]["processingNotes"]): void {
+  if (notes === undefined) return;
+  if (notes.length > 10_000) invalidEvidence();
+  for (const note of notes) {
+    if (note.severity !== "warning" || !/^[A-Z0-9_.-]{1,128}$/.test(note.code) || !note.message.trim() || note.message.length > 8_192) invalidEvidence();
+  }
+}
+
 export function createObsidianOutputAdapter(options: ObsidianOutputOptions): OutputAdapter {
   return new ObsidianOutputAdapter(options);
 }
@@ -50,11 +76,8 @@ class ObsidianOutputAdapter implements OutputAdapter {
   async publish(input: Parameters<OutputAdapter["publish"]>[0], context: PublishContext): Promise<PublishReceipt> {
     abort(input.signal);
     const evidence = allEvidence(input);
-    if (evidence.some((item) => {
-      const timestampValid = item.timestampMs !== undefined && Number.isFinite(item.timestampMs) && item.timestampMs >= 0;
-      const quoteValid = typeof item.sourceQuote === "string" && item.sourceQuote.trim().length > 0;
-      return !timestampValid && !quoteValid;
-    })) throw new AppError({ code: "OBSIDIAN_EVIDENCE_INVALID", retryable: false, publicMessage: "Every Obsidian citation requires a source quote or a finite, non-negative media timestamp" });
+    for (const item of evidence) validateEvidenceReference(item);
+    validateProcessingNotes(input.summary.processingNotes);
     const safeSource = { ...input.source, canonicalUrl: canonicalSourceUrl(input.source.canonicalUrl) };
     if (!context.versionHash || context.versionHash.length > 512 || input.source.contentId.length > 1_024 || input.source.title.length > 4_096) throw new AppError({ code: "OBSIDIAN_CONTENT_INVALID", retryable: false, publicMessage: "Obsidian source metadata is invalid" });
     await this.assertIdentity(this.vault, this.vaultReal, this.vaultIdentity); await this.options.raceHook?.("afterVaultValidation", this.vault); await this.assertIdentity(this.vault, this.vaultReal, this.vaultIdentity);
