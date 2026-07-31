@@ -287,4 +287,51 @@ describe("Baidu connector notes", () => {
     expect(extract).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`\\.${format}$`)), format, undefined);
     expect(acquired.artifacts).toEqual(expect.arrayContaining([{ kind: "text", text: `${format.toUpperCase()} note evidence`, path: expect.stringMatching(new RegExp(`\\.${format}$`)), provenance: "original" }]));
   });
+
+  it.each(["pptx", "xlsx", "png"] as const)(
+    "acquires a primary %s file as a structured document artifact",
+    async (extension) => {
+      const file: BaiduFile = {
+        fsId: 11,
+        path: `/course/notes.${extension}`,
+        name: `notes.${extension}`,
+        size: 4,
+      };
+      const root = temp();
+      mkdirSync(path.join(root, "job"));
+      const client = {
+        findFile: vi.fn(async () => file),
+        listDirectory: vi.fn(async () => [file]),
+        download: vi.fn(async (_file: BaiduFile, dir: string) => {
+          const target = path.join(dir, file.name);
+          writeFileSync(target, "note");
+          return target;
+        }),
+      };
+      const extractStructured = vi.fn(async (_path: string, format: string) => ({
+        format,
+        text: format === "image" ? "" : "structured evidence",
+        blocks: [],
+        degraded: [],
+      }));
+
+      const acquired = await new BaiduConnector({
+        client: client as never,
+        extractStructuredDocument: extractStructured as never,
+      }).acquire(
+        { source: "baidu:file:11", signal: new AbortController().signal },
+        path.join(root, "job"),
+      );
+
+      expect(acquired.descriptor.media).toBe("text");
+      expect(acquired.artifacts).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "document",
+            format: extension === "png" ? "image" : extension,
+          }),
+        ]),
+      );
+    },
+  );
 });

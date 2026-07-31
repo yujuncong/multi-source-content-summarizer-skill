@@ -7,9 +7,11 @@ import { open, type Entry, type ZipFile } from "yauzl";
 
 import type {
   DocumentBlock,
+  DocumentFormat,
   StructuredDocument,
 } from "../domain/contracts.js";
 import { AppError } from "../domain/errors.js";
+import { extractOpenXmlDocument } from "./openxml.js";
 
 export interface DocumentLimits {
   maxInputBytes?: number;
@@ -251,7 +253,7 @@ async function extractDocx(
 
 export async function extractStructuredDocument(
   file: string,
-  format: "pdf" | "docx",
+  format: DocumentFormat,
   input: DocumentLimits = {},
 ): Promise<StructuredDocument> {
   const configured = limits(input);
@@ -263,6 +265,22 @@ export async function extractStructuredDocument(
   }
 
   try {
+    if (format === "image") {
+      return {
+        format,
+        text: "",
+        blocks: [],
+        degraded: [
+          {
+            code: "DOCUMENT_STRUCTURE_DEGRADED",
+            message: "Image text requires the optional OCR capability",
+          },
+        ],
+      };
+    }
+    if (format === "pptx" || format === "xlsx") {
+      return await extractOpenXmlDocument(file, format, configured);
+    }
     return format === "docx"
       ? await extractDocx(file, configured)
       : await extractPdf(file, configured);

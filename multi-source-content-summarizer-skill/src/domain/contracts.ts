@@ -195,7 +195,13 @@ export type AcquisitionArtifact =
   | { kind: "media"; path: string; mediaType: "video" | "audio"; screenshotAuthorized: boolean }
   | { kind: "timed-subtitles"; path: string; format: "vtt" | "srt"; provenance: "platform" | "user" }
   | { kind: "text"; text: string; path?: string; provenance: "platform-api" | "web" | "local" | "original" | "exported" }
-  | { kind: "document"; path: string; format: "pdf" | "docx"; provenance: "original" | "exported" };
+  | {
+      kind: "document";
+      path: string;
+      format: DocumentFormat;
+      provenance: "original" | "exported";
+      structure?: StructuredDocument;
+    };
 
 export interface SourceConnector {
   /** @throws {AppError} */
