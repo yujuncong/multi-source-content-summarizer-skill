@@ -7,11 +7,13 @@ import { parseConfig } from "../../src/config/load.js";
 import { createTranscriptionProvider } from "../../src/ai/transcription.js";
 import { createVisionProvider } from "../../src/ai/vision.js";
 import { createSummaryProvider } from "../../src/ai/summary.js";
-import type { SourceDescriptor } from "../../src/domain/contracts.js";
+import type { EvidenceBundle, SourceDescriptor } from "../../src/domain/contracts.js";
+import { createEvidenceItem } from "../../src/evidence/model.js";
 
 const source: SourceDescriptor = { kind: "web", contentId: "video-1", title: "Demo", canonicalUrl: "https://example.test/v/1", canProcess: true, media: "video" };
 const ev = (value: { timestampMs?: number; framePath?: string; sourceQuote?: string }) => ({ timestampMs: value.timestampMs ?? null, framePath: value.framePath ?? null, sourceQuote: value.sourceQuote ?? null });
 const grounded = (evidence = ev({ timestampMs: 0 })) => ({ abstract: "x", abstractEvidence: [evidence], sections: [{ title: "x", body: "x", evidence: [evidence] }], cards: [] });
+const groundedById = (evidenceId: string, evidence: Record<string, unknown> = { evidenceId }) => ({ abstract: "x", abstractEvidence: [evidence], sections: [{ title: "x", body: "x", evidence: [{ evidenceId }] }], cards: [] });
 
 describe("AI providers", () => {
   it("builds independent OpenAI-compatible clients without exposing keys", () => {
@@ -211,6 +213,106 @@ describe("AI providers", () => {
     const create = vi.fn().mockResolvedValue({ output_text: JSON.stringify(grounded(fakeQuote)) });
     const provider = createSummaryProvider({ client: { responses: { create } }, model: "m" });
     await expect(provider.summarize({ source, transcript: [{ startMs: 0, endMs: 10, text: "real words" }], frames: [], sourceText: "more real words", signal: new AbortController().signal })).rejects.toMatchObject({ code: "AI_EVIDENCE_INVALID" });
+  });
+
+  it("resolves a supplied evidence ID to trusted page, block, and quote fields", async () => {
+    const item = createEvidenceItem({
+      sourceId: "web:video-1@hash:one",
+      kind: "document-paragraph",
+      text: "trusted text",
+      locator: { type: "document", pageNumber: 3, blockId: "pdf-p3-b2" },
+      provenance: "original",
+    });
+    const evidence: EvidenceBundle = {
+      sourceId: item.sourceId,
+      items: [
+        item,
+        createEvidenceItem({
+          sourceId: item.sourceId,
+          kind: "frame",
+          locator: { type: "media", startMs: 1000, frameId: "frame-0001" },
+          provenance: "extracted",
+          retainedAssetPath: "C:\\private\\job\\frame-1000.jpg",
+        }),
+      ],
+      degraded: [{ code: "OCR_OPTIONAL", message: "OCR was unavailable" }],
+    };
+    const create = vi.fn().mockResolvedValue({
+      output_text: JSON.stringify(groundedById(item.id)),
+    });
+
+    const result = await createSummaryProvider({
+      client: { responses: { create } },
+      model: "evidence-model",
+    }).summarize({
+      source,
+      transcript: [],
+      frames: [],
+      evidence,
+      signal: new AbortController().signal,
+    });
+
+    expect(result.abstractEvidence[0]).toEqual({
+      evidenceId: item.id,
+      pageNumber: 3,
+      blockId: "pdf-p3-b2",
+      sourceQuote: "trusted text",
+    });
+    expect(result.processingNotes).toEqual([
+      { code: "OCR_OPTIONAL", message: "OCR was unavailable", severity: "warning" },
+    ]);
+    const request = create.mock.calls[0]?.[0];
+    expect(JSON.stringify(create.mock.calls)).not.toContain("C:\\private\\job");
+    expect(request.text.format.schema.properties.abstractEvidence.items.required).toEqual([
+      "evidenceId",
+    ]);
+  });
+
+  it("rejects invented, model-derived-only, and locator-mutated evidence", async () => {
+    const original = createEvidenceItem({
+      sourceId: "web:video-1@hash:one",
+      kind: "document-paragraph",
+      text: "trusted text",
+      locator: { type: "document", pageNumber: 3, blockId: "pdf-p3-b2" },
+      provenance: "original",
+    });
+    const derived = createEvidenceItem({
+      sourceId: original.sourceId,
+      kind: "document-paragraph",
+      text: "model interpretation",
+      locator: { type: "document", pageNumber: 3, blockId: "derived" },
+      provenance: "model-derived",
+    });
+    const baseInput = {
+      source,
+      transcript: [],
+      frames: [],
+      signal: new AbortController().signal,
+    };
+
+    for (const testCase of [
+      {
+        bundle: { sourceId: original.sourceId, items: [original], degraded: [] },
+        response: groundedById("ev_00000000000000000000000000000000"),
+      },
+      {
+        bundle: { sourceId: derived.sourceId, items: [derived], degraded: [] },
+        response: groundedById(derived.id),
+      },
+      {
+        bundle: { sourceId: original.sourceId, items: [original], degraded: [] },
+        response: groundedById(original.id, { evidenceId: original.id, pageNumber: 99 }),
+      },
+    ] satisfies Array<{ bundle: EvidenceBundle; response: unknown }>) {
+      const create = vi.fn().mockResolvedValue({ output_text: JSON.stringify(testCase.response) });
+      const provider = createSummaryProvider({
+        client: { responses: { create } },
+        model: "evidence-model",
+      });
+      await expect(
+        provider.summarize({ ...baseInput, evidence: testCase.bundle }),
+      ).rejects.toMatchObject({ code: "AI_EVIDENCE_INVALID" });
+    }
   });
 
   it("uses OpenAI strict schemas with every object property required and nullable evidence", async () => {
