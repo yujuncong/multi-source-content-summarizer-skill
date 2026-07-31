@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -153,5 +153,107 @@ describe("turnkey runtime", () => {
     const request = { summaryInstructions: "Summarize audio", obsidian: { project: "Inbox", tags: ["audio"] }, screenshots: { policy: "key" as const, maxCount: 3 } }; const job = await runtime.service.create("local", "audio", request, new AbortController().signal);
     await runtime.worker.runOnce(new AbortController().signal);
     expect(runtime.service.get(job.id)).toMatchObject({ state: "completed", cleanupStatus: "done" }); runtime.close();
+  });
+
+  it("does not invoke document OCR when image OCR is explicitly disabled", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "mscs-runtime-image-ocr-disabled-"));
+    const cacheRoot = path.join(root, "cache");
+    const vaultPath = path.join(root, "vault");
+    mkdirSync(cacheRoot);
+    mkdirSync(vaultPath);
+    writeFileSync(path.join(root, "mscs.config.yaml"), [
+      `cacheRoot: ${JSON.stringify(cacheRoot)}`,
+      "obsidian:",
+      `  vaultPath: ${JSON.stringify(vaultPath)}`,
+      "models:",
+      "  transcription: { provider: openai, model: t }",
+      "  vision: { provider: openai, model: v }",
+      "  summary: { provider: openai, model: s }",
+      "processing:",
+      "  documents: { provider: builtin, complexLayoutFallback: disabled, imageOcr: disabled }",
+      "  transcription: { wordTimestamps: optional, diarization: disabled }",
+      "connectors:",
+      "  obsidian: { enabled: true }",
+      "",
+    ].join("\n"));
+    const descriptor = {
+      kind: "local" as const,
+      contentId: "image-source",
+      title: "scan.png",
+      canonicalUrl: "https://local.invalid/image-source",
+      canProcess: true,
+      media: "text" as const,
+    };
+    let ocrCalls = 0;
+    const runtime = await (await import("../../src/runtime/default.js")).createMscsRuntime({
+      cwd: root,
+      environment: {},
+      dependencies: {
+        connectors: {
+          local: {
+            async inspect() { return descriptor; },
+            async acquire(_input, targetDir) {
+              const imagePath = path.join(targetDir, "local-source.png");
+              writeFileSync(imagePath, "scan");
+              return {
+                descriptor,
+                files: [imagePath],
+                artifacts: [{
+                  kind: "document" as const,
+                  path: imagePath,
+                  format: "image" as const,
+                  provenance: "original" as const,
+                  structure: {
+                    format: "image" as const,
+                    text: "",
+                    blocks: [],
+                    degraded: [{
+                      code: "DOCUMENT_STRUCTURE_DEGRADED",
+                      message: "Image text requires the optional OCR capability",
+                    }],
+                  },
+                }],
+              };
+            },
+          },
+        },
+        documentOcrEngine: {
+          async recognize() {
+            ocrCalls += 1;
+            return { text: "must not run", confidence: 1 };
+          },
+        },
+        summaryProvider: {
+          async summarize({ evidence }) {
+            const evidenceId = evidence!.items[0]!.id;
+            return {
+              abstract: "Scanned source",
+              abstractEvidence: [{ evidenceId }],
+              sections: [],
+              cards: [],
+            };
+          },
+        },
+        outputAdapter: {
+          async publish() {
+            return {
+              sourceNote: path.join(vaultPath, "source.md"),
+              cards: [],
+              retainedAttachments: [],
+              verified: true,
+            };
+          },
+        },
+      },
+    });
+    try {
+      const job = await runtime.service.create("local", "ignored", { summaryInstructions: "x", obsidian: { project: "Inbox", tags: [] }, screenshots: { policy: "none", maxCount: 0 } }, new AbortController().signal);
+      await runtime.worker.runOnce(new AbortController().signal);
+      expect(runtime.service.get(job.id)).toMatchObject({ state: "completed", cleanupStatus: "done" });
+      expect(ocrCalls).toBe(0);
+    } finally {
+      runtime.close();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

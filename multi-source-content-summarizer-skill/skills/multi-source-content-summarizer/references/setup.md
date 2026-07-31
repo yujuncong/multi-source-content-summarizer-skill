@@ -16,6 +16,32 @@ For OpenAI, create a project and key only through the [OpenAI API key page](http
 
 Setup securely collects the required AI credentials after model selection. Choose the explicit shared AI key option to write only `AI_API_KEY`, or choose independent credentials to write `TRANSCRIPTION_API_KEY`, `VISION_API_KEY`, and `SUMMARY_API_KEY`. Existing managed keys remain unchanged on a rerun unless the matching prompt supplies a replacement. `OPENAI_API_KEY` remains a legacy runtime fallback but is not written by setup. Setup remains explicitly unverified until `mscs doctor` succeeds; do not start a worker or process sources before that check.
 
+## Evidence processing profile
+
+Setup writes a strict `processing` section with built-in document parsing, disabled complex-layout fallback, optional image OCR, optional provider-native word timestamps, and disabled diarization. Unknown provider names are rejected rather than ignored. The current safe profile is:
+
+```yaml
+processing:
+  documents:
+    provider: builtin
+    complexLayoutFallback: disabled
+    imageOcr: optional
+  transcription:
+    wordTimestamps: optional
+    diarization: disabled
+```
+
+Docling and WhisperX are not installed, invoked, or offered by setup because their scanned repositories did not pass this project's Skill-installation security gate. Do not add their executables to this configuration: phase one implements compatible provider boundaries without enabling those third-party repositories. Doctor reports `processing:documents:builtin`, `processing:word-timestamps`, `processing:diarization`, and `processing:image-ocr`; it never probes Docling or WhisperX. Optional Tesseract absence degrades only image OCR.
+
+The summary model receives bounded evidence records with stable IDs and safe locators, never local retained-file paths. It must cite only `evidenceId`; the host resolves that ID back to the trusted page/block, time range, anonymous speaker, quote, and cited attachment. Rendered Obsidian examples are:
+
+```markdown
+- ev\_0123456789abcdef0123456789abcdef · 第 1 页 · pdf\-p1\-b1 · 引文: source text
+- ev\_fedcba9876543210fedcba9876543210 · 00:03:12–00:03:18 · SPEAKER\_01 · 引文: spoken text
+```
+
+Platform VTT/SRT subtitles take precedence over audio transcription. Word timing is requested only when the selected transcription provider supports it; otherwise the runtime preserves segment-level timestamps. Diarization remains disabled by default. Trusted future provider adapters may emit speakers, but checkpoint validation accepts only anonymous `SPEAKER_01`-style labels.
+
 ## Baidu OAuth 2.0
 
 Register an application through the [Baidu Developer Center](https://developer.baidu.com/). Complete Baidu's OAuth 2.0 authorization-code flow through the official application outside this CLI, using one exact, fixed loopback redirect such as `http://127.0.0.1:53682/oauth/baidu/callback` and only the read scopes required by the source. Register the identical scheme, address, port, and path in the developer console; do not use a wildcard port or `localhost` in one place and `127.0.0.1` in the other. Version 1 setup then accepts the resulting access token through the secret prompt and stores it as `BAIDU_ACCESS_TOKEN`; YAML records `oauth2-access-token` mode. Renew an expired token through the same official OAuth application flow. Do not enter a client secret, authorization code, or refresh token into the access-token prompt, and do not use password collection, copied browser sessions, or undocumented endpoints.
@@ -56,7 +82,7 @@ The doctor creates one uniquely named canary only inside `<vault>/.mscs-health`,
 
 Binary health checks execute each program directly with its version flag and shell execution disabled. A missing optional binary or unavailable connector appears as one capability failure or skip; other working capabilities remain available.
 
-For an authorized local audio/video source, use MCP source kind `local` with an absolute file path. The connector accepts only supported real regular files, rejects relative paths, symlinks, junctions, and unsupported extensions, and copies the input into the private job cache. The original file remains untouched. The raw local path is stored only as the private durable acquisition locator and is omitted from public job status and logs.
+For an authorized local source, use MCP source kind `local` with an absolute file path. Audio/video formats are joined by `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.png`, `.jpg`, `.jpeg`, `.tif`, `.tiff`, and `.webp`. The connector accepts only supported real regular files, rejects relative paths, symlinks, junctions, and unsupported extensions, and copies the input into the private job cache. The original file remains untouched. The raw local path is stored only as the private durable acquisition locator and is omitted from public job status and logs.
 
 ## Public Bilibili mode
 
@@ -64,7 +90,7 @@ Version 1 supports only public Bilibili content and does not support authenticat
 
 ## Baidu text and document notes
 
-Accessible `.md` and `.txt` notes are read with a byte limit. Accessible PDF and DOCX primary files or sidecars are extracted locally and treated as untrusted source text with `original` or `exported` provenance. PDF extraction limits file size, page count, and output text; DOCX preflight rejects encrypted or malformed ZIP structures and limits input size, entry count, declared uncompressed bytes, and output text. These document artifacts never enter FFmpeg. Private Netdisk paths and file IDs remain internal; Obsidian citations use the stable official Baidu Netdisk web reference.
+Accessible `.md` and `.txt` notes are read with a byte limit. Accessible PDF, DOCX, PPTX, XLSX, PNG, JPEG, TIFF, and WebP primary files or sidecars are extracted locally and treated as untrusted source evidence with `original` or `exported` provenance. PDF extraction limits file size, page count, and output text; DOCX/PPTX/XLSX preflight rejects encrypted, traversal-bearing, malformed, or oversized ZIP structures and bounds entry count, declared uncompressed bytes, and output text. Images use optional Tesseract OCR. Complex-layout fallback is disabled: parser warnings are published as processing notes, image OCR failure completes with `DOCUMENT_STRUCTURE_DEGRADED`, and a wholly unreadable/malformed PDF fails rather than inventing page content. These document artifacts never enter FFmpeg. Private Netdisk paths and file IDs remain internal; Obsidian citations use the stable official Baidu Netdisk web reference.
 
 ## Runtime bootstrap security
 
@@ -76,4 +102,18 @@ Local Codex clients share `~/.codex/config.toml`; trusted repositories may use `
 
 Run a worker continuously with `npm run worker`. Run `npm run digest -- schedule` continuously, or register a Windows daily task at 10:00 that invokes `node <absolute-dist-bin-digest.js> send <yesterday-YYYY-MM-DD>` while the machine uses Asia/Shanghai time. Use `preview YYYY-MM-DD`, `send YYYY-MM-DD`, and the explicit `--retry-terminal` option for manual diagnosis and recovery. The digest for Shanghai date D is sent on D+1.
 
-Successful jobs delete their copied/downloaded media, extracted audio, checkpoint files, and non-retained frames only after verified Obsidian publication. Content-hashed screenshots copied into the vault are retained. Failed jobs keep only their owned cache for 24 hours, after which cleanup may remove it. Never point the cache at the vault or place either root inside the other.
+Successful jobs delete their copied/downloaded sources, extracted audio, checkpoint files, and non-retained frames only after verified Obsidian publication. Content-hashed screenshots or document images are copied into the vault only when cited and are then retained. Failed jobs keep only their owned cache for 24 hours, after which cleanup may remove it. Never point the cache at the vault or place either root inside the other.
+
+Operator commands, from the repository root:
+
+```powershell
+npm run setup
+npm run doctor -- --json
+npm run worker
+npm run mcp
+npm run digest -- schedule
+npm run build
+npm run validate:skill
+npm test
+npm run test:e2e
+```

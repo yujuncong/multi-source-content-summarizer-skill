@@ -210,7 +210,10 @@ describe("buildEvidenceBundle", () => {
     });
 
     expect(bundle.degraded).toEqual([
-      expect.objectContaining({ code: "DOCUMENT_STRUCTURE_DEGRADED" }),
+      {
+        code: "DOCUMENT_STRUCTURE_DEGRADED",
+        message: "Image OCR was unavailable; other evidence remains usable",
+      },
     ]);
     expect(bundle.items).toEqual(
       expect.arrayContaining([expect.objectContaining({ kind: "platform-text" })]),

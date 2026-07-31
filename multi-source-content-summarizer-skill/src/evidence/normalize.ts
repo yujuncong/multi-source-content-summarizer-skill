@@ -318,7 +318,18 @@ export async function buildEvidenceBundle(
       }
     } catch (error) {
       if (unsafeOrCancelled(error, input.signal)) throw error;
-      if (!degraded.some((item) => item.code === "DOCUMENT_STRUCTURE_DEGRADED")) {
+      degraded = degraded.filter(
+        (item) =>
+          !(
+            item.code === "DOCUMENT_STRUCTURE_DEGRADED" &&
+            /image.*ocr|ocr.*image/i.test(item.message)
+          ),
+      );
+      if (!degraded.some(
+        (item) =>
+          item.code === "DOCUMENT_STRUCTURE_DEGRADED" &&
+          item.message === "Image OCR was unavailable; other evidence remains usable",
+      )) {
         degraded.push({
           code: "DOCUMENT_STRUCTURE_DEGRADED",
           message: "Image OCR was unavailable; other evidence remains usable",
