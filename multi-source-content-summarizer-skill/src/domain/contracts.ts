@@ -37,6 +37,68 @@ export interface TranscriptSegment {
   endMs: number;
   text: string;
   speaker?: string;
+  words?: TranscriptWord[];
+  alignment?: TranscriptAlignment;
+  language?: string;
+  confidence?: number;
+}
+
+export interface TranscriptWord {
+  startMs: number;
+  endMs: number;
+  text: string;
+  confidence?: number;
+  speaker?: string;
+}
+
+export type TranscriptAlignment = "native" | "aligned" | "estimated" | "unavailable";
+
+export type EvidenceKind =
+  | "transcript-segment"
+  | "transcript-word"
+  | "subtitle"
+  | "document-heading"
+  | "document-paragraph"
+  | "document-table"
+  | "document-image"
+  | "frame"
+  | "ocr"
+  | "platform-text"
+  | "web-text";
+
+export type EvidenceLocator =
+  | { type: "media"; startMs: number; endMs?: number; speaker?: string; frameId?: string }
+  | {
+      type: "document";
+      pageNumber?: number;
+      blockId: string;
+      bbox?: readonly [number, number, number, number];
+    }
+  | { type: "web"; canonicalUrl: string; selector?: string; quoteHash: string }
+  | { type: "platform"; contentId: string; itemId?: string };
+
+export interface EvidenceItem {
+  id: string;
+  sourceId: string;
+  kind: EvidenceKind;
+  text?: string;
+  locator: EvidenceLocator;
+  confidence?: number;
+  provenance: "platform" | "original" | "extracted" | "model-derived";
+  contentHash: string;
+  retainedAssetPath?: string;
+}
+
+export interface EvidenceBundle {
+  sourceId: string;
+  items: EvidenceItem[];
+  degraded: Array<{ code: string; message: string }>;
+}
+
+export interface ProcessingNote {
+  code: string;
+  message: string;
+  severity: "warning";
 }
 
 export interface FrameEvidence {
@@ -58,7 +120,12 @@ export interface KnowledgeCard {
 }
 
 export interface EvidenceReference {
+  evidenceId?: string;
   timestampMs?: number;
+  endTimestampMs?: number;
+  speaker?: string;
+  pageNumber?: number;
+  blockId?: string;
   framePath?: string;
   sourceQuote?: string;
 }
@@ -72,6 +139,7 @@ export interface SummaryResult {
     evidence: EvidenceReference[];
   }>;
   cards: KnowledgeCard[];
+  processingNotes?: ProcessingNote[];
 }
 
 export interface PublishContext {
