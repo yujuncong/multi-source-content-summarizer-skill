@@ -101,6 +101,24 @@ export interface ProcessingNote {
   severity: "warning";
 }
 
+export type DocumentFormat = "pdf" | "docx" | "pptx" | "xlsx" | "image";
+export type DocumentBlockKind = "heading" | "paragraph" | "list" | "table" | "image";
+
+export interface DocumentBlock {
+  blockId: string;
+  kind: DocumentBlockKind;
+  text?: string;
+  pageNumber?: number;
+  bbox?: [number, number, number, number];
+}
+
+export interface StructuredDocument {
+  format: DocumentFormat;
+  text: string;
+  blocks: DocumentBlock[];
+  degraded: Array<{ code: string; message: string }>;
+}
+
 export interface FrameEvidence {
   timestampMs: number;
   path: string;
