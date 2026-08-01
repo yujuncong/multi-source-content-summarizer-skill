@@ -250,3 +250,136 @@ export interface NotificationAdapter {
     signal: AbortSignal;
   }): Promise<void>;
 }
+
+export type CollectionState =
+  | "queued"
+  | "distilling"
+  | "synthesizing"
+  | "publishing"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type MissingSourcePolicy = "fail-fast" | "continue-with-missing";
+
+export interface ContentCollectionRequest {
+  title: string;
+  summaryInstructions: string;
+  obsidian: { project: string; tags: string[] };
+  missingSourcePolicy?: MissingSourcePolicy;
+}
+
+export type CollectionMember =
+  | {
+      status: "ready";
+      jobId: string;
+      source: SourceDescriptor;
+      versionHash: string;
+      snapshotHash: string;
+    }
+  | {
+      status: "missing";
+      jobId: string;
+      source: SourceDescriptor;
+      versionHash: string;
+      missingCode: "COLLECTION_SOURCE_SNAPSHOT_UNAVAILABLE";
+    };
+
+export interface SourceSnapshot {
+  hash: string;
+  sourceJobId: string;
+  source: SourceDescriptor;
+  versionHash: string;
+  capturedAt: string;
+  transcript: TranscriptSegment[];
+  frames: FrameEvidence[];
+  evidence: EvidenceBundle;
+  sourceText?: string;
+  processingNotes: ProcessingNote[];
+}
+
+export type DistilledClaimKind = "fact" | "recommendation" | "procedure" | "open-question";
+
+export interface CollectionEvidenceReference {
+  sourceJobId: string;
+  snapshotHash: string;
+  evidenceId: string;
+}
+
+export interface DistilledClaim {
+  id: string;
+  topic: string;
+  kind: DistilledClaimKind;
+  statement: string;
+  evidence: CollectionEvidenceReference[];
+}
+
+export interface SourceDistillation {
+  cacheKey: string;
+  sourceJobId: string;
+  snapshotHash: string;
+  claims: DistilledClaim[];
+  processingNotes: ProcessingNote[];
+}
+
+export interface CollectionAgreement {
+  topic: string;
+  statement: string;
+  evidence: CollectionEvidenceReference[];
+}
+
+export interface CollectionConflict {
+  topic: string;
+  positions: Array<{
+    sourceJobId: string;
+    statement: string;
+    evidence: CollectionEvidenceReference[];
+  }>;
+}
+
+export interface CollectionSynthesis {
+  abstract: string;
+  agreements: CollectionAgreement[];
+  conflicts: CollectionConflict[];
+  sections: Array<{
+    title: string;
+    body: string;
+    evidence: CollectionEvidenceReference[];
+  }>;
+  cards: KnowledgeCard[];
+  processingNotes: ProcessingNote[];
+}
+
+export interface CollectionPublishReceipt {
+  collectionNote: string;
+  cards: string[];
+  retainedAttachments: string[];
+  verified: boolean;
+}
+
+export interface SourceDistiller {
+  /** @throws {AppError} */
+  distill(input: { snapshot: SourceSnapshot; instructions: string; signal: AbortSignal }): Promise<SourceDistillation>;
+}
+
+export interface CollectionSynthesizer {
+  /** @throws {AppError} */
+  synthesize(input: {
+    request: ContentCollectionRequest;
+    members: CollectionMember[];
+    snapshots: SourceSnapshot[];
+    distillations: SourceDistillation[];
+    signal: AbortSignal;
+  }): Promise<CollectionSynthesis>;
+}
+
+export interface CollectionOutputAdapter {
+  /** @throws {AppError} */
+  publish(input: {
+    collectionId: string;
+    request: ContentCollectionRequest;
+    members: CollectionMember[];
+    synthesis: CollectionSynthesis;
+    signal: AbortSignal;
+  }): Promise<CollectionPublishReceipt>;
+}
