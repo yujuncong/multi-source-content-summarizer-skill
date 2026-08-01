@@ -207,6 +207,11 @@ export class CollectionRepository {
     return row ? toSnapshot(row) : undefined;
   }
 
+  getSnapshotForJob(sourceJobId: string): SourceSnapshot | undefined {
+    const row = this.database.prepare("SELECT * FROM source_snapshots WHERE source_job_id = ?").get(sourceJobId) as SnapshotRow | undefined;
+    return row ? toSnapshot(row) : undefined;
+  }
+
   create(input: CreateCollectionInput): CollectionRecord {
     assertNonBlank(input.collectionKey, "collection key");
     assertNonBlank(input.request.title, "collection title");

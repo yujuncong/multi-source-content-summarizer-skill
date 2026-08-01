@@ -5,8 +5,9 @@ import path from "node:path";
 
 import { z } from "zod";
 
-import type { AcquiredSource, FrameEvidence, JobState, PublishReceipt, SourceDescriptor, SummaryResult, TranscriptSegment } from "../domain/contracts.js";
+import type { AcquiredSource, EvidenceBundle, FrameEvidence, JobState, PublishReceipt, SourceDescriptor, SummaryResult, TranscriptSegment } from "../domain/contracts.js";
 import { AppError } from "../domain/errors.js";
+import type { CollectionRepository } from "../collections/repository.js";
 import type { JobRecord, JobRepository, OwnedArtifactInput } from "./repository.js";
 
 const sourceSchema = z.object({
@@ -97,21 +98,45 @@ const evidenceSchema = z.object({
   if (value.endTimestampMs !== undefined && (value.timestampMs === undefined || value.endTimestampMs < value.timestampMs)) context.addIssue({ code: "custom", path: ["endTimestampMs"], message: "Evidence time range is invalid" });
 });
 const frameSchema = z.array(z.object({ timestampMs: z.number().finite().nonnegative(), path: z.string().min(1).max(32_768), score: z.number().finite(), ocrText: z.string().max(1_000_000), reason: z.array(z.string().max(1_024)).max(128) }).strict()).max(10_000);
+const evidenceLocatorSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("media"), startMs: z.number().int().nonnegative(), endMs: z.number().int().nonnegative().optional(), speaker: speakerSchema.optional(), frameId: z.string().min(1).max(1_024).optional() }).strict(),
+  z.object({ type: z.literal("document"), pageNumber: z.number().int().positive().optional(), blockId: z.string().min(1).max(1_024), bbox: bboxSchema.optional() }).strict(),
+  z.object({ type: z.literal("web"), canonicalUrl: z.string().url().max(8_192), selector: z.string().min(1).max(4_096).optional(), quoteHash: z.string().min(1).max(1_024) }).strict(),
+  z.object({ type: z.literal("platform"), contentId: z.string().min(1).max(4_096), itemId: z.string().min(1).max(4_096).optional() }).strict(),
+]);
+const evidenceBundleSchema = z.object({
+  sourceId: z.string().min(1).max(8_192),
+  items: z.array(z.object({
+    id: z.string().min(1).max(1_024), sourceId: z.string().min(1).max(8_192),
+    kind: z.enum(["transcript-segment", "transcript-word", "subtitle", "document-heading", "document-paragraph", "document-table", "document-image", "frame", "ocr", "platform-text", "web-text"]),
+    text: z.string().max(20_000_000).optional(), locator: evidenceLocatorSchema,
+    confidence: z.number().finite().min(0).max(1).optional(),
+    provenance: z.enum(["platform", "original", "extracted", "model-derived"]), contentHash: z.string().min(1).max(1_024),
+  }).strict()).max(1_000_000),
+  degraded: z.array(degradationSchema).max(10_000),
+}).strict();
 const cardSchema = z.object({ slug: z.string().min(1).max(256), title: z.string().min(1).max(4_096), summary: z.string().max(1_000_000), body: z.string().max(5_000_000), links: z.array(z.string().max(256)).max(10_000), provenance: z.enum(["extracted", "inferred", "ambiguous"]), evidence: z.array(evidenceSchema).max(100_000) }).strict();
 const processingNoteSchema = z.object({ code: z.string().min(1).max(128).regex(/^[A-Z0-9_.-]+$/), message: z.string().min(1).max(8_192), severity: z.literal("warning") }).strict();
 const summarySchema = z.object({ abstract: z.string().max(5_000_000), abstractEvidence: z.array(evidenceSchema).max(100_000), sections: z.array(z.object({ title: z.string().max(4_096), body: z.string().max(5_000_000), evidence: z.array(evidenceSchema).max(100_000) }).strict()).max(10_000), cards: z.array(cardSchema).max(10_000), processingNotes: z.array(processingNoteSchema).max(10_000).optional() }).strict();
+const summaryPipelineResultSchema = z.object({ summary: summarySchema, evidence: evidenceBundleSchema, sourceText: z.string().max(20_000_000).optional() }).strict();
 const receiptSchema = z.object({ sourceNote: z.string().min(1).max(32_768), cards: z.array(z.string().min(1).max(32_768)).max(10_000), retainedAttachments: z.array(z.string().min(1).max(32_768)).max(10_000), verified: z.boolean() }).strict();
+
+export interface SummaryPipelineResult {
+  summary: SummaryResult;
+  evidence: EvidenceBundle;
+  sourceText?: string;
+}
 
 export interface WorkerPipeline {
   acquire(input: { source: SourceDescriptor; sourceLocator: string; request: JobRecord["request"]; targetDir: string; signal: AbortSignal }): Promise<AcquiredSource>;
   transcribe(input: { acquired: AcquiredSource; targetDir: string; signal: AbortSignal }): Promise<{ transcript: TranscriptSegment[]; files: string[] }>;
   analyze(input: { acquired: AcquiredSource; request: JobRecord["request"]; targetDir: string; signal: AbortSignal }): Promise<{ frames: FrameEvidence[]; files: string[] }>;
-  summarize(input: { source: SourceDescriptor; request: JobRecord["request"]; acquired: AcquiredSource; transcript: TranscriptSegment[]; frames: FrameEvidence[]; signal: AbortSignal }): Promise<SummaryResult>;
+  summarize(input: { source: SourceDescriptor; request: JobRecord["request"]; acquired: AcquiredSource; transcript: TranscriptSegment[]; frames: FrameEvidence[]; signal: AbortSignal }): Promise<SummaryResult | SummaryPipelineResult>;
   publish(input: { jobId: string; versionHash: string; source: SourceDescriptor; request: JobRecord["request"]; summary: SummaryResult; transcript: TranscriptSegment[]; signal: AbortSignal }): Promise<PublishReceipt>;
   cleanup(input: { jobId: string; retainedPaths: readonly string[]; publishingVerified: boolean; signal: AbortSignal }): Promise<void>;
 }
 
-export interface JobWorkerOptions { repository: JobRepository; cacheRoot: string; pipeline: WorkerPipeline; workerId: string; leaseMs?: number; retry?: { maxAttempts?: number; baseDelayMs?: number }; crashHook?: (phase: "afterMarkerRenameBeforeCommit" | "afterStageCommit", stage: string) => void | Promise<void> }
+export interface JobWorkerOptions { repository: JobRepository; snapshotRepository?: Pick<CollectionRepository, "putSnapshot">; cacheRoot: string; pipeline: WorkerPipeline; workerId: string; leaseMs?: number; retry?: { maxAttempts?: number; baseDelayMs?: number }; crashHook?: (phase: "afterMarkerRenameBeforeCommit" | "afterStageCommit", stage: string) => void | Promise<void> }
 
 export function computePublishVersionHash(input: {
   requestVersion: string;
@@ -128,6 +153,13 @@ function adapterValue<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
   if (!result.success) throw new AppError({ code: "ADAPTER_OUTPUT_INVALID", retryable: false, publicMessage: "An adapter returned invalid data", cause: result.error });
   return result.data;
+}
+function summaryPipelineValue(value: unknown): { summary: SummaryResult; evidence?: EvidenceBundle; sourceText?: string } {
+  const summary = summarySchema.safeParse(value);
+  if (summary.success) return { summary: summary.data };
+  const staged = summaryPipelineResultSchema.safeParse(value);
+  if (staged.success) return staged.data;
+  throw new AppError({ code: "ADAPTER_OUTPUT_INVALID", retryable: false, publicMessage: "An adapter returned invalid data", cause: staged.error });
 }
 function cancelled(cause?: unknown): AppError { return new AppError({ code: "JOB_CANCELLED", retryable: false, publicMessage: "Job was cancelled", cause }); }
 function cleanupPending(cause?: unknown): AppError { return new AppError({ code: "CLEANUP_PENDING", retryable: true, publicMessage: "Published output is complete; temporary-file cleanup remains pending", cause }); }
@@ -222,7 +254,16 @@ export class JobWorker {
     if (ranks[state] >= 5 && !summaryPayload) { state = repository.rewindOwned(id, claimToken, "summarizing").state; }
     let summary = summaryPayload?.summary;
     if (state === "summarizing") {
-      if (!summary) { repository.assertOwnership(id, claimToken); summary = adapterValue(summarySchema, await this.options.pipeline.summarize({ source: claimed.source, request: claimed.request, acquired, transcript, frames, signal })); repository.assertOwnership(id, claimToken); }
+      if (!summary) {
+        repository.assertOwnership(id, claimToken);
+        const result = summaryPipelineValue(await this.options.pipeline.summarize({ source: claimed.source, request: claimed.request, acquired, transcript, frames, signal }));
+        repository.assertOwnership(id, claimToken);
+        summary = result.summary;
+        if (result.evidence && this.options.snapshotRepository) {
+          this.persistSourceSnapshot({ job: claimed, transcript, frames, summary, evidence: result.evidence, sourceText: result.sourceText });
+          repository.assertOwnership(id, claimToken);
+        }
+      }
       this.abort(signal); state = (await this.commitCheckpoint(id, claimToken, jobDir, "summary", "summarizing", "publishing", { summary }, [], signal)).state;
     }
     if (!summary) throw new AppError({ code: "CHECKPOINT_MISSING", retryable: false, publicMessage: "Summary checkpoint is missing" });
@@ -244,6 +285,37 @@ export class JobWorker {
   }
 
   private abort(signal: AbortSignal): void { if (signal.aborted) throw cancelled(signal.reason); }
+  private persistSourceSnapshot(input: {
+    job: JobRecord;
+    transcript: TranscriptSegment[];
+    frames: FrameEvidence[];
+    summary: SummaryResult;
+    evidence: EvidenceBundle;
+    sourceText?: string;
+  }): void {
+    const repository = this.options.snapshotRepository;
+    if (!repository) return;
+    const evidence: EvidenceBundle = {
+      sourceId: input.evidence.sourceId,
+      items: input.evidence.items.map(({ retainedAssetPath: _retainedAssetPath, ...item }) => item),
+      degraded: input.evidence.degraded.map((item) => ({ ...item })),
+    };
+    const frames = input.frames.map(({ path: _path, ...frame }) => frame);
+    const processingNotes = input.summary.processingNotes
+      ?? evidence.degraded.map((item) => ({ ...item, severity: "warning" as const }));
+    const material = {
+      sourceJobId: input.job.id,
+      source: input.job.source,
+      versionHash: input.job.versionHash,
+      transcript: input.transcript,
+      frames,
+      evidence,
+      ...(input.sourceText !== undefined ? { sourceText: input.sourceText } : {}),
+      processingNotes,
+    };
+    const hash = `sha256:${createHash("sha256").update(JSON.stringify(material)).digest("hex")}`;
+    repository.putSnapshot({ ...material, hash, capturedAt: new Date().toISOString() });
+  }
   private async commitCheckpoint(jobId: string, claimToken: string, jobDir: string, kind: string, expectedState: JobState, nextState: JobState, payload: unknown, files: readonly string[], signal: AbortSignal): Promise<JobRecord> {
     const prepared = await this.prepareCheckpointArtifacts(jobId, claimToken, jobDir, kind, payload, files, signal);
     const result = this.options.repository.commitStageOwned({ jobId, claimToken, expectedState, nextState, artifacts: prepared.artifacts, deleteKinds: prepared.candidateKinds }); await this.options.crashHook?.("afterStageCommit", kind); return result;

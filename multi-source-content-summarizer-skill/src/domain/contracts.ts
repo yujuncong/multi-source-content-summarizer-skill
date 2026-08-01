@@ -292,7 +292,7 @@ export interface SourceSnapshot {
   versionHash: string;
   capturedAt: string;
   transcript: TranscriptSegment[];
-  frames: FrameEvidence[];
+  frames: Array<Omit<FrameEvidence, "path">>;
   evidence: EvidenceBundle;
   sourceText?: string;
   processingNotes: ProcessingNote[];

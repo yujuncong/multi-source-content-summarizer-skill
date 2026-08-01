@@ -15,6 +15,7 @@ import { openDatabase } from "../db/database.js";
 import type { FrameEvidence, OutputAdapter, SourceConnector, SourceKind, SummaryProvider, TranscriptSegment, TranscriptionProvider, VisionProvider } from "../domain/contracts.js";
 import { AppError } from "../domain/errors.js";
 import { buildEvidenceBundle } from "../evidence/normalize.js";
+import { CollectionRepository } from "../collections/repository.js";
 import { JobRepository } from "../jobs/repository.js";
 import { JobService, type DigestService } from "../jobs/service.js";
 import { JobWorker, type JobWorkerOptions, type WorkerPipeline } from "../jobs/worker.js";
@@ -44,7 +45,7 @@ export interface RuntimeDependencies {
   mediaProcessorFactory?: (signal: AbortSignal) => Pick<MediaProcessor, "prepare">;
 }
 export interface DefaultRuntimeOptions { cwd?: string; environment?: Environment; dependencies?: RuntimeDependencies; worker?: Partial<Pick<JobWorkerOptions, "workerId" | "retry" | "crashHook" | "leaseMs">> }
-export interface MscsRuntime { service: JobService; worker: JobWorker; digest?: DigestService; close(): void }
+export interface MscsRuntime { service: JobService; worker: JobWorker; collections: CollectionRepository; digest?: DigestService; close(): void }
 
 async function fileEnvironment(cwd: string): Promise<Record<string, string>> {
   try { return parseEnv(await readFile(path.join(cwd, ".env"), "utf8")); }
@@ -137,7 +138,11 @@ function pipeline(config: AppConfig, repository: JobRepository, sourceConnectors
           ? { ocrEngine: dependencies.documentOcrEngine ?? createTesseractCliOcrEngine() }
           : {}),
       });
-      return provider.summarize({ source, transcript, frames, evidence, ...(sourceText ? { sourceText } : {}), instructions: request.summaryInstructions, signal });
+      return {
+        summary: await provider.summarize({ source, transcript, frames, evidence, ...(sourceText ? { sourceText } : {}), instructions: request.summaryInstructions, signal }),
+        evidence,
+        ...(sourceText ? { sourceText } : {}),
+      };
     },
     async publish({ source, request, summary: result, transcript, versionHash, signal }) { if (!output) throw new AppError({ code: "OBSIDIAN_DISABLED", retryable: false, publicMessage: "Obsidian publishing is disabled" }); return output.publish({ source, summary: result, signal }, { versionHash, transcriptReference: `${transcript.length} timestamped segments`, project: request.obsidian.project, tags: request.obsidian.tags }); },
     async cleanup({ jobId, retainedPaths }) { await cache.cleanupJob(jobId, retainedPaths); },
@@ -158,10 +163,10 @@ function digest(config: AppConfig, repository: JobRepository, runner: SafeProces
 export async function createMscsRuntime(options: DefaultRuntimeOptions = {}): Promise<MscsRuntime> {
   const cwd = path.resolve(options.cwd ?? process.cwd()); const environment = { ...await fileEnvironment(cwd), ...(options.environment ?? process.env) };
   const configuredPath = environment.MSCS_CONFIG_PATH; const configPath = configuredPath ? path.resolve(cwd, configuredPath) : path.join(cwd, "mscs.config.yaml");
-  const config = loadConfig(configPath, environment); const database = openDatabase(config); const repository = new JobRepository(database); const runner = new SafeProcessRunner();
+  const config = loadConfig(configPath, environment); const database = openDatabase(config); const repository = new JobRepository(database); const collections = new CollectionRepository(database); const runner = new SafeProcessRunner();
   const sourceConnectors = { ...connectors(config, environment, runner), ...(options.dependencies?.connectors ?? {}) }; const digestService = digest(config, repository, runner);
   const cache = new CacheManager({ cacheRoot: config.cacheRoot, repository });
   const service = new JobService({ repository, connectors: sourceConnectors, cleanup: { async cleanup(jobId) { const result = await cache.cleanupJob(jobId, []); return { deferredUntil: result.deferredUntil }; } }, ...(digestService ? { digest: digestService } : {}) });
-  const worker = new JobWorker({ repository, cacheRoot: config.cacheRoot, pipeline: pipeline(config, repository, sourceConnectors, options.dependencies), workerId: options.worker?.workerId ?? `worker-${process.pid}`, ...(options.worker?.retry ? { retry: options.worker.retry } : {}), ...(options.worker?.crashHook ? { crashHook: options.worker.crashHook } : {}), ...(options.worker?.leaseMs ? { leaseMs: options.worker.leaseMs } : {}) });
-  return { service, worker, ...(digestService ? { digest: digestService } : {}), close: () => database.close() };
+  const worker = new JobWorker({ repository, snapshotRepository: collections, cacheRoot: config.cacheRoot, pipeline: pipeline(config, repository, sourceConnectors, options.dependencies), workerId: options.worker?.workerId ?? `worker-${process.pid}`, ...(options.worker?.retry ? { retry: options.worker.retry } : {}), ...(options.worker?.crashHook ? { crashHook: options.worker.crashHook } : {}), ...(options.worker?.leaseMs ? { leaseMs: options.worker.leaseMs } : {}) });
+  return { service, worker, collections, ...(digestService ? { digest: digestService } : {}), close: () => database.close() };
 }
