@@ -137,7 +137,7 @@ export class CollectionWorker {
       let receipt = stageReceipt(repository.getStage(claimed.id, "publish_receipt"));
       if (!receipt) {
         repository.assertOwnership(claimed.id, claimed.claimToken);
-        const result = await this.options.output.publish({ collectionId: claimed.id, request: claimed.request, members, synthesis, signal });
+        const result = await this.options.output.publish({ collectionId: claimed.id, request: claimed.request, members, snapshots: sourceSnapshots, synthesis, signal });
         repository.assertOwnership(claimed.id, claimed.claimToken);
         if (!result.verified) throw new AppError({ code: "COLLECTION_PUBLISH_UNVERIFIED", retryable: false, publicMessage: "Published collection output could not be verified" });
         receipt = result;

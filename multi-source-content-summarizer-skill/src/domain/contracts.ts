@@ -390,6 +390,7 @@ export interface CollectionOutputAdapter {
     collectionId: string;
     request: ContentCollectionRequest;
     members: CollectionMember[];
+    snapshots: SourceSnapshot[];
     synthesis: CollectionSynthesis;
     signal: AbortSignal;
   }): Promise<CollectionPublishReceipt>;
