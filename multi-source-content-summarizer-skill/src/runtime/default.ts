@@ -16,6 +16,14 @@ import type { FrameEvidence, OutputAdapter, SourceConnector, SourceKind, Summary
 import { AppError } from "../domain/errors.js";
 import { buildEvidenceBundle } from "../evidence/normalize.js";
 import { CollectionRepository } from "../collections/repository.js";
+import { CollectionService } from "../collections/service.js";
+import { OpenAiSourceDistiller } from "../collections/distiller.js";
+import { OpenAiCollectionSynthesizer } from "../collections/collection-synthesizer.js";
+import { CollectionWorker } from "../collections/worker.js";
+import { createCollectionOutputAdapter } from "../outputs/collection.js";
+import { SkillCandidateWriter } from "../skills/candidate-writer.js";
+import { RoundRobinWorker } from "./round-robin-worker.js";
+import type { RunOnceWorker } from "../jobs/worker-loop.js";
 import { JobRepository } from "../jobs/repository.js";
 import { JobService, type DigestService } from "../jobs/service.js";
 import { JobWorker, type JobWorkerOptions, type WorkerPipeline } from "../jobs/worker.js";
@@ -45,7 +53,7 @@ export interface RuntimeDependencies {
   mediaProcessorFactory?: (signal: AbortSignal) => Pick<MediaProcessor, "prepare">;
 }
 export interface DefaultRuntimeOptions { cwd?: string; environment?: Environment; dependencies?: RuntimeDependencies; worker?: Partial<Pick<JobWorkerOptions, "workerId" | "retry" | "crashHook" | "leaseMs">> }
-export interface MscsRuntime { service: JobService; worker: JobWorker; collections: CollectionRepository; digest?: DigestService; close(): void }
+export interface MscsRuntime { service: JobService; worker: RunOnceWorker; collections: CollectionService; digest?: DigestService; close(): void }
 
 async function fileEnvironment(cwd: string): Promise<Record<string, string>> {
   try { return parseEnv(await readFile(path.join(cwd, ".env"), "utf8")); }
@@ -163,10 +171,29 @@ function digest(config: AppConfig, repository: JobRepository, runner: SafeProces
 export async function createMscsRuntime(options: DefaultRuntimeOptions = {}): Promise<MscsRuntime> {
   const cwd = path.resolve(options.cwd ?? process.cwd()); const environment = { ...await fileEnvironment(cwd), ...(options.environment ?? process.env) };
   const configuredPath = environment.MSCS_CONFIG_PATH; const configPath = configuredPath ? path.resolve(cwd, configuredPath) : path.join(cwd, "mscs.config.yaml");
-  const config = loadConfig(configPath, environment); const database = openDatabase(config); const repository = new JobRepository(database); const collections = new CollectionRepository(database); const runner = new SafeProcessRunner();
+  const config = loadConfig(configPath, environment); const database = openDatabase(config); const repository = new JobRepository(database); const collectionRepository = new CollectionRepository(database); const collections = new CollectionService(collectionRepository, repository); const runner = new SafeProcessRunner();
   const sourceConnectors = { ...connectors(config, environment, runner), ...(options.dependencies?.connectors ?? {}) }; const digestService = digest(config, repository, runner);
   const cache = new CacheManager({ cacheRoot: config.cacheRoot, repository });
   const service = new JobService({ repository, connectors: sourceConnectors, cleanup: { async cleanup(jobId) { const result = await cache.cleanupJob(jobId, []); return { deferredUntil: result.deferredUntil }; } }, ...(digestService ? { digest: digestService } : {}) });
-  const worker = new JobWorker({ repository, snapshotRepository: collections, cacheRoot: config.cacheRoot, pipeline: pipeline(config, repository, sourceConnectors, options.dependencies), workerId: options.worker?.workerId ?? `worker-${process.pid}`, ...(options.worker?.retry ? { retry: options.worker.retry } : {}), ...(options.worker?.crashHook ? { crashHook: options.worker.crashHook } : {}), ...(options.worker?.leaseMs ? { leaseMs: options.worker.leaseMs } : {}) });
+  const workerId = options.worker?.workerId ?? `worker-${process.pid}`;
+  const jobWorker = new JobWorker({ repository, snapshotRepository: collectionRepository, cacheRoot: config.cacheRoot, pipeline: pipeline(config, repository, sourceConnectors, options.dependencies), workerId, ...(options.worker?.retry ? { retry: options.worker.retry } : {}), ...(options.worker?.crashHook ? { crashHook: options.worker.crashHook } : {}), ...(options.worker?.leaseMs ? { leaseMs: options.worker.leaseMs } : {}) });
+  const collectionOutput = config.connectors?.obsidian?.enabled === false ? undefined : createCollectionOutputAdapter({ vaultPath: config.obsidian.vaultPath, staging: true });
+  const collectionWorker = collectionOutput
+    ? new CollectionWorker({
+      repository: collectionRepository,
+      distiller: new OpenAiSourceDistiller({
+        client: lazyClient(config, "summary")().client,
+        model: config.models.summary.model,
+        providerFingerprint: `${config.models.summary.provider}:${config.models.summary.baseUrl ?? "https://api.openai.com/v1"}:${config.models.summary.model}`,
+      }),
+      synthesizer: new OpenAiCollectionSynthesizer({ client: lazyClient(config, "summary")().client, model: config.models.summary.model }),
+      output: collectionOutput,
+      candidateWriter: new SkillCandidateWriter({ vaultPath: config.obsidian.vaultPath, staging: true }),
+      workerId: `${workerId}-collections`,
+      ...(options.worker?.retry ? { retry: options.worker.retry } : {}),
+      ...(options.worker?.leaseMs ? { leaseMs: options.worker.leaseMs } : {}),
+    })
+    : undefined;
+  const worker: RunOnceWorker = collectionWorker ? new RoundRobinWorker([jobWorker, collectionWorker]) : jobWorker;
   return { service, worker, collections, ...(digestService ? { digest: digestService } : {}), close: () => database.close() };
 }

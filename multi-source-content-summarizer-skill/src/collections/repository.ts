@@ -290,6 +290,13 @@ export class CollectionRepository {
     return row ? toRecord(row) : undefined;
   }
 
+  list(input: { state?: CollectionState; limit: number; offset: number }): CollectionRecord[] {
+    const rows = input.state
+      ? this.database.prepare("SELECT * FROM collections WHERE state = ? ORDER BY created_at, rowid LIMIT ? OFFSET ?").all(input.state, input.limit, input.offset) as CollectionRow[]
+      : this.database.prepare("SELECT * FROM collections ORDER BY created_at, rowid LIMIT ? OFFSET ?").all(input.limit, input.offset) as CollectionRow[];
+    return rows.map(toRecord);
+  }
+
   listMembers(collectionId: string): CollectionMember[] {
     const rows = this.database.prepare(`SELECT job_id, version_hash, snapshot_hash, source_json, missing_code
       FROM collection_members WHERE collection_id = ? ORDER BY ordinal`).all(collectionId) as MemberRow[];
