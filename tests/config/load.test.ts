@@ -15,6 +15,27 @@ const validConfig = {
 };
 
 describe("parseConfig", () => {
+  it("defaults to built-in documents, optional word timestamps, and disabled diarization", () => {
+    expect(parseConfig(validConfig).processing).toEqual({
+      documents: {
+        provider: "builtin",
+        complexLayoutFallback: "disabled",
+        imageOcr: "optional",
+      },
+      transcription: { wordTimestamps: "optional", diarization: "disabled" },
+    });
+  });
+
+  it("rejects unknown external processing providers", () => {
+    expect(() => parseConfig({
+      ...validConfig,
+      processing: {
+        documents: { provider: "docling" },
+        transcription: { diarization: "whisperx" },
+      },
+    })).toThrow(/provider|diarization|invalid/i);
+  });
+
   it("rejects cache paths that contain the vault", () => {
     expect(() =>
       parseConfig({ cacheRoot: "C:/vault/cache", obsidian: { vaultPath: "C:/vault" } }),

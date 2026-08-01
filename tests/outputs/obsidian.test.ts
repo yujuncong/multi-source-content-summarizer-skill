@@ -27,6 +27,57 @@ function fixture() {
 }
 
 describe("Obsidian output", () => {
+  it("renders trusted document and media evidence without exposing local paths", async () => {
+    const value = fixture();
+    value.summary.abstractEvidence = [
+      {
+        evidenceId: `ev_${"a".repeat(32)}`,
+        pageNumber: 4,
+        blockId: "pdf-p4-b2",
+        sourceQuote: "document fact",
+      },
+      {
+        evidenceId: `ev_${"b".repeat(32)}`,
+        timestampMs: 61_000,
+        endTimestampMs: 64_000,
+        speaker: "SPEAKER_01",
+        sourceQuote: "spoken fact",
+      },
+    ];
+
+    const receipt = await createObsidianOutputAdapter({ vaultPath: value.vault }).publish(
+      { source: value.source, summary: value.summary, signal: new AbortController().signal },
+      { versionHash: "evidence-locations-v1" },
+    );
+    const note = readFileSync(receipt.sourceNote, "utf8");
+
+    expect(note).toContain("第 4 页 · pdf\\-p4\\-b2");
+    expect(note).toContain("00:01:01–00:01:04 · SPEAKER\\_01");
+    expect(note).toContain(`ev\\_${"a".repeat(32)}`);
+    expect(note).not.toContain(path.dirname(value.frame));
+  });
+
+  it("renders host-owned degradation notes separately from factual evidence", async () => {
+    const value = fixture();
+    value.summary.processingNotes = [
+      {
+        code: "DOCUMENT_STRUCTURE_DEGRADED",
+        message: "Page 2 contained no readable text",
+        severity: "warning",
+      },
+    ];
+
+    const receipt = await createObsidianOutputAdapter({ vaultPath: value.vault }).publish(
+      { source: value.source, summary: value.summary, signal: new AbortController().signal },
+      { versionHash: "processing-notes-v1" },
+    );
+    const note = readFileSync(receipt.sourceNote, "utf8");
+
+    expect(note).toContain("## 处理说明");
+    expect(note).toContain("DOCUMENT\\_STRUCTURE\\_DEGRADED");
+    expect(note).toContain("Page 2 contained no readable text");
+  });
+
   it("publishes quoted web evidence without inventing a media timestamp", async () => {
     const value = fixture();
     const source: SourceDescriptor = { kind: "web", contentId: "article", title: "Article", canonicalUrl: "https://example.com/article", canProcess: true, media: "text" };
@@ -198,6 +249,21 @@ describe("Obsidian output", () => {
     const value = fixture(); value.summary.cards[0]!.evidence[0] = { timestampMs, framePath: value.frame };
     await expect(createObsidianOutputAdapter({ vaultPath: value.vault }).publish(
       { source: value.source, summary: value.summary, signal: new AbortController().signal }, { versionHash: "v1" },
+    )).rejects.toMatchObject({ code: "OBSIDIAN_EVIDENCE_INVALID" });
+    expect(readdirSync(value.vault)).toEqual([]);
+  });
+
+  it.each([
+    { evidenceId: "ev_not-valid", sourceQuote: "quote" },
+    { evidenceId: `ev_${"a".repeat(32)}`, pageNumber: 0, blockId: "p0" },
+    { evidenceId: `ev_${"a".repeat(32)}`, timestampMs: 2_000, endTimestampMs: 1_000 },
+    { evidenceId: `ev_${"a".repeat(32)}`, timestampMs: 1_000, speaker: "Alice" },
+  ])("rejects invalid resolved evidence fields before creating output", async (invalid) => {
+    const value = fixture();
+    value.summary.abstractEvidence = [invalid];
+    await expect(createObsidianOutputAdapter({ vaultPath: value.vault }).publish(
+      { source: value.source, summary: value.summary, signal: new AbortController().signal },
+      { versionHash: "invalid-resolved-evidence" },
     )).rejects.toMatchObject({ code: "OBSIDIAN_EVIDENCE_INVALID" });
     expect(readdirSync(value.vault)).toEqual([]);
   });
