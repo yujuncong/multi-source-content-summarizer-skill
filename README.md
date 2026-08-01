@@ -101,6 +101,14 @@ Restart the Codex client after editing configuration and verify with `/mcp` or `
 
 ## Sources and credentials
 
+## Multi-source collections
+
+After each selected source job is `completed` and published, use the MCP `create_collection` tool with its job IDs and a collection request. A collection never reacquires source media: it uses immutable evidence snapshots captured before each job's temporary cache is removed. The default `continue-with-missing` policy records an older completed job with no snapshot as a visible missing member; `fail-fast` rejects that collection at creation.
+
+The collection worker uses the configured `summary` model for per-source evidence-grounded claims and conflict-preserving synthesis. It writes a cited report under `Collections/` and bidirectionally linked cards under `Collection Cards/` in the chosen Obsidian project. The report shows participating job/version/snapshot identities, coverage, disagreements, and processing warnings. Citations are checked again against the exact member snapshot before publication.
+
+Set `candidateSkill.slug` in a collection request only when you want a review-only candidate Skill. It is written under `generated-skills/<slug>/` with a manifest and file hashes; it is never installed, enabled, or merged into an active Skill automatically.
+
 - Local file: pass an absolute path with `kind: "local"`. Supported documents are `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.png`, `.jpg`, `.jpeg`, `.tif`, `.tiff`, and `.webp`, in addition to the listed audio/video formats. Only real regular files are copied; relative paths, symlinks, junctions, and unsupported extensions are rejected.
 - Baidu Netdisk: create a Baidu developer application and register one exact fixed loopback callback such as `http://127.0.0.1:53682/oauth/baidu/callback`. Complete the authorization-code flow in the official app, request read-only scopes, then store only the resulting access token as `BAIDU_ACCESS_TOKEN`. Use `baidu:path:/folder/video.mp4` or `baidu:file:123456`. Text and supported document primary files or accessible same-name note sidecars bypass FFmpeg. Supported document formats match local ingestion: PDF, DOCX, PPTX, XLSX, PNG, JPEG, TIFF, and WebP. Extraction is local and bounded by file, page, ZIP-entry, decompression, and text limits.
 - Bilibili: install `yt-dlp`; only public Bilibili ingestion is shipped in version 1. Platform subtitles are parsed directly into timestamped segments. When screenshots are requested, verified public media is also downloaded within the configured size bound and used only for frame evidence; with screenshot policy `none`, subtitle-first jobs do not download media. This release does not support authenticated Bilibili sessions or cookies.
