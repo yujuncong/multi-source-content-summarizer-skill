@@ -158,7 +158,7 @@ export class OpenAiSourceDistiller implements SourceDistiller {
   }
 }
 
-interface CacheKeySourceDistiller extends SourceDistiller {
+export interface CacheKeySourceDistiller extends SourceDistiller {
   cacheKeyFor(snapshotHash: string, instructions: string): string;
 }
 

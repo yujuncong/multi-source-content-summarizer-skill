@@ -13,6 +13,7 @@ import type {
 } from "../../src/domain/contracts.js";
 import { JobRepository } from "../../src/jobs/repository.js";
 import { CollectionRepository } from "../../src/collections/repository.js";
+import { AppError } from "../../src/domain/errors.js";
 
 const databases: Database.Database[] = [];
 const directories: string[] = [];
@@ -127,5 +128,30 @@ describe("CollectionRepository", () => {
     expect(first?.id).toBe(collection.id);
     expect(second?.id).toBe(collection.id);
     expect(second?.claimToken).not.toBe(first?.claimToken);
+  });
+
+  it("retries a retryable failure from durable distillation checkpoints", () => {
+    const { jobs, collections } = createRepositories();
+    const job = jobs.create({ sourceKey: "web:retry", source, versionHash: "version-1" });
+    const snapshot = collections.putSnapshot(snapshotFor(job.id));
+    collections.create({
+      collectionKey: "collection:retry",
+      request,
+      members: [{ status: "ready", jobId: job.id, source, versionHash: "version-1", snapshotHash: snapshot.hash }],
+    });
+    const now = new Date("2026-08-02T02:00:00.000Z");
+    const claim = collections.claimNext({ workerId: "worker-a", now })!;
+
+    const failed = collections.recordFailureOwned(
+      claim.id,
+      claim.claimToken,
+      new AppError({ code: "AI_TEMPORARY_FAILURE", retryable: true, publicMessage: "AI provider is temporarily unavailable" }),
+      { maxAttempts: 2, delayMs: 1_000, now },
+    );
+
+    expect(failed).toMatchObject({ state: "failed", nextAttemptAt: "2026-08-02T02:00:01.000Z" });
+    expect(collections.claimNext({ workerId: "too-early", now })).toBeUndefined();
+    expect(collections.claimNext({ workerId: "retry", now: new Date("2026-08-02T02:00:01.000Z") }))
+      .toMatchObject({ id: claim.id, state: "distilling" });
   });
 });

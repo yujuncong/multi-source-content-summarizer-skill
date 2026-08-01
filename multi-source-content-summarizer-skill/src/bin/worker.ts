@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 
-import type { JobWorker } from "../jobs/worker.js";
-import { runWorkerLoop } from "../jobs/worker-loop.js";
+import { runWorkerLoop, type RunOnceWorker } from "../jobs/worker-loop.js";
 import { trustedRuntimeModuleUrl } from "./runtime-module.js";
 
-interface RuntimeModule { createMscsRuntime?: () => Promise<{ worker: JobWorker }> | { worker: JobWorker } }
+interface RuntimeModule { createMscsRuntime?: () => Promise<{ worker: RunOnceWorker }> | { worker: RunOnceWorker } }
 
 export async function runWorkerMain(environment: NodeJS.ProcessEnv = process.env): Promise<void> {
   const runtimeModule = await import(await trustedRuntimeModuleUrl(environment.MSCS_RUNTIME_MODULE)) as RuntimeModule;

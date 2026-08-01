@@ -98,6 +98,8 @@ function migrateUnsafe(database: Database.Database): void {
       error_json TEXT,
       claimed_at TEXT,
       attempts INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at TEXT,
+      failed_at TEXT,
       worker_token TEXT,
       worker_id TEXT,
       lease_until TEXT,
@@ -194,6 +196,12 @@ function migrateUnsafe(database: Database.Database): void {
   };
   for (const [name, definition] of Object.entries(additions)) {
     if (!columns.has(name)) database.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${definition}`);
+  }
+  const collectionColumns = new Set(
+    (database.prepare("PRAGMA table_info(collections)").all() as Array<{ name: string }>).map((row) => row.name),
+  );
+  for (const [name, definition] of Object.entries({ next_attempt_at: "TEXT", failed_at: "TEXT" })) {
+    if (!collectionColumns.has(name)) database.exec(`ALTER TABLE collections ADD COLUMN ${name} ${definition}`);
   }
   if (!columns.has("source_locator")) {
     const rows = database.prepare("SELECT id, source_json, state, updated_at FROM jobs WHERE source_locator = ''").all() as Array<{ id: string; source_json: string; state: string; updated_at: string }>;

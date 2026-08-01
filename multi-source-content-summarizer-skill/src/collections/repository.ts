@@ -30,6 +30,8 @@ export interface CollectionRecord {
   error: unknown;
   claimedAt: string | null;
   attempts: number;
+  nextAttemptAt: string | null;
+  failedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -43,6 +45,7 @@ export interface CollectionClaimOptions {
   leaseMs?: number;
   now?: Date;
 }
+export interface CollectionFailureOptions { maxAttempts: number; delayMs: number; now?: Date }
 
 interface CollectionRow {
   id: string;
@@ -54,6 +57,8 @@ interface CollectionRow {
   error_json: string | null;
   claimed_at: string | null;
   attempts: number;
+  next_attempt_at: string | null;
+  failed_at: string | null;
   worker_token: string | null;
   worker_id: string | null;
   lease_until: string | null;
@@ -131,6 +136,8 @@ function toRecord(row: CollectionRow): CollectionRecord {
     error: row.error_json === null ? null : JSON.parse(row.error_json),
     claimedAt: row.claimed_at,
     attempts: row.attempts,
+    nextAttemptAt: row.next_attempt_at,
+    failedAt: row.failed_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -162,6 +169,10 @@ function toMember(row: MemberRow): CollectionMember {
     };
   }
   throw new Error("Collection member has neither a source snapshot nor a supported missing-source code");
+}
+
+function serializeError(error: AppError): string {
+  return JSON.stringify({ code: error.code, retryable: error.retryable, publicMessage: error.publicMessage });
 }
 
 function assertNonBlank(value: string, field: string): void {
@@ -293,18 +304,19 @@ export class CollectionRepository {
       const row = this.database.prepare(`SELECT * FROM collections WHERE
         state = 'queued'
         OR (state IN ('distilling', 'synthesizing', 'publishing') AND (lease_until IS NULL OR lease_until <= ?))
-        ORDER BY created_at, rowid LIMIT 1`).get(now) as CollectionRow | undefined;
+        OR (state = 'failed' AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?)
+        ORDER BY created_at, rowid LIMIT 1`).get(now, now) as CollectionRow | undefined;
       if (!row) {
         this.database.exec("COMMIT");
         return undefined;
       }
-      const nextState = row.state === "queued" ? "distilling" : row.state;
-      if (row.state === "queued") {
+      const nextState = row.state === "queued" || row.state === "failed" ? "distilling" : row.state;
+      if (row.state === "queued" || row.state === "failed") {
         assertCollectionTransition(row.state, nextState);
         this.appendEvent(row.id, row.state, nextState, null, now);
       }
       const claimToken = randomUUID();
-      this.database.prepare(`UPDATE collections SET state = ?, checkpoint_state = ?, error_json = NULL, claimed_at = ?,
+      this.database.prepare(`UPDATE collections SET state = ?, checkpoint_state = ?, error_json = NULL, claimed_at = ?, next_attempt_at = NULL,
         attempts = attempts + 1, worker_token = ?, worker_id = ?, lease_until = ?, updated_at = ? WHERE id = ?`)
         .run(nextState, nextState, now, claimToken, options.workerId, leaseUntil, now, row.id);
       const claimed = this.requireCollection(row.id);
@@ -349,6 +361,27 @@ export class CollectionRepository {
         .run(to, to, terminal ? 1 : 0, terminal ? 1 : 0, terminal ? 1 : 0, timestamp, id, claimToken, timestamp, current.state);
       if (changed.changes !== 1) throw new AppError({ code: "COLLECTION_LEASE_LOST", retryable: true, publicMessage: "Collection ownership was lost" });
       this.appendEvent(id, current.state, to, null, timestamp);
+      return this.requireCollection(id);
+    });
+    return toRecord(run());
+  }
+
+  recordFailureOwned(id: string, claimToken: string, error: AppError, options: CollectionFailureOptions): CollectionRecord {
+    const run = this.database.transaction(() => {
+      const now = options.now ?? new Date();
+      this.assertOwnership(id, claimToken, now);
+      const current = this.requireCollection(id);
+      assertCollectionTransition(current.state, "failed");
+      const timestamp = now.toISOString();
+      const serialized = serializeError(error);
+      const retryable = error.retryable && current.attempts < options.maxAttempts;
+      const nextAttemptAt = retryable ? new Date(now.getTime() + Math.max(1, options.delayMs)).toISOString() : null;
+      const changed = this.database.prepare(`UPDATE collections SET state = 'failed', checkpoint_state = ?, error_json = ?, next_attempt_at = ?, failed_at = ?,
+        worker_token = NULL, worker_id = NULL, lease_until = NULL, updated_at = ?
+        WHERE id = ? AND worker_token = ? AND lease_until > ? AND state = ?`)
+        .run(current.state, serialized, nextAttemptAt, timestamp, timestamp, id, claimToken, timestamp, current.state);
+      if (changed.changes !== 1) throw new AppError({ code: "COLLECTION_LEASE_LOST", retryable: true, publicMessage: "Collection ownership was lost" });
+      this.appendEvent(id, current.state, "failed", serialized, timestamp);
       return this.requireCollection(id);
     });
     return toRecord(run());
