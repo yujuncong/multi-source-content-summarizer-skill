@@ -41,6 +41,27 @@ function text(result: Awaited<ReturnType<ReturnType<typeof createContentToolDefi
 }
 
 describe("MCP content tools", () => {
+  it("accepts bounded visual retrieval requests and rejects a required request without screenshots", async () => {
+    const value = fixture();
+    const create = createContentToolDefinitions(value.service).find((item) => item.name === "create_job")!;
+
+    await expect(create.schema.parseAsync({
+      kind: "web",
+      source: "https://example.com/visual",
+      request: { ...request, visualRetrieval: { mode: "auto", query: "  find the chart  " } },
+    })).resolves.toMatchObject({ request: { visualRetrieval: { mode: "auto", query: "find the chart" } } });
+
+    await expect(create.schema.parseAsync({
+      kind: "web",
+      source: "https://example.com/visual",
+      request: {
+        ...request,
+        screenshots: { policy: "none", maxCount: 0 },
+        visualRetrieval: { mode: "required" },
+      },
+    })).rejects.toThrow(/visual retrieval requires screenshots/i);
+  });
+
   it("registers exactly eight v1 tools with strict schemas and correct side-effect annotations", async () => {
     const value = fixture(); const registered: Array<{ name: string; config: Record<string, unknown> }> = [];
     const server = { registerTool(name: string, config: Record<string, unknown>) { registered.push({ name, config }); } };
