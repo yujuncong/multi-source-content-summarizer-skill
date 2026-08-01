@@ -96,6 +96,34 @@ describe("turnkey runtime", () => {
     expect(runtime.service.get(job.id)).toMatchObject({ state: "completed" }); expect(mediaCalls).toBe(1); expect(transcriptionCalls).toBe(0); expect(visionPath).toMatch(/[\\/]\.vision-input-[^\\/]+[\\/]1500\.jpg$/); runtime.close();
   });
 
+  it("passes only the highest-ranked visual evidence to a required visual summary", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "mscs-runtime-visual-retrieval-")); const cacheRoot = path.join(root, "cache"); const vaultPath = path.join(root, "vault"); mkdirSync(cacheRoot); mkdirSync(vaultPath);
+    writeFileSync(path.join(root, "mscs.config.yaml"), [
+      `cacheRoot: ${JSON.stringify(cacheRoot)}`,
+      "obsidian:", `  vaultPath: ${JSON.stringify(vaultPath)}`,
+      "models:", "  transcription: { provider: openai, model: t }", "  vision: { provider: openai, model: v }", "  summary: { provider: openai, model: s }",
+      "processing:", "  visualRetrieval: { maxEntries: 20, maxResults: 1, intentTerms: [chart] }",
+      "connectors:", "  obsidian: { enabled: true }", "",
+    ].join("\n"));
+    const descriptor = { kind: "local" as const, contentId: "visual", title: "visual.mp4", canonicalUrl: "https://local.invalid/visual", canProcess: true, media: "video" as const };
+    let summaryFrames: number[] = []; let summaryVisualTimes: number[] = [];
+    const runtime = await (await import("../../src/runtime/default.js")).createMscsRuntime({ cwd: root, environment: {}, dependencies: {
+      connectors: { local: { async inspect() { return descriptor; }, async acquire(_input, targetDir) { const media = path.join(targetDir, "input.mp4"); writeFileSync(media, "video"); return { descriptor, files: [media], artifacts: [{ kind: "media" as const, path: media, mediaType: "video" as const, screenshotAuthorized: true }] }; } } },
+      mediaProcessorFactory: () => ({ async prepare(_input, targetDir) { const generated = path.join(targetDir, ".media-visual"); const frameDir = path.join(generated, "frames"); mkdirSync(frameDir, { recursive: true }); const audioPath = path.join(generated, "audio.wav"); const first = path.join(frameDir, "first.jpg"); const second = path.join(frameDir, "second.jpg"); writeFileSync(audioPath, "audio"); writeFileSync(first, "first"); writeFileSync(second, "second"); return { audioPath, durationMs: 50_000, candidates: [{ timestampMs: 12_000, path: first, sceneScore: 1, sharpness: 1, brightness: 0.5, perceptualHash: "a", ocrText: "" }, { timestampMs: 44_000, path: second, sceneScore: 1, sharpness: 1, brightness: 0.5, perceptualHash: "b", ocrText: "" }], warnings: [] }; } }),
+      transcriptionProvider: { async transcribe() { return [{ startMs: 10_000, endMs: 14_000, text: "Click export to save the chart." }, { startMs: 42_000, endMs: 46_000, text: "The export chart confirms the monthly result." }]; } },
+      visionProvider: { async analyze({ targetDir }) { return readdirSync(targetDir).sort().map((name) => ({ timestampMs: Number.parseInt(name), path: path.join(targetDir, name), score: 1, ocrText: Number.parseInt(name) === 12_000 ? "Export chart" : "Monthly metrics", reason: ["key"] })); } },
+      summaryProvider: { async summarize(input) { summaryFrames = input.frames.map((frame) => frame.timestampMs); summaryVisualTimes = input.evidence!.items.filter((item) => (item.kind === "frame" || item.kind === "ocr") && item.locator.type === "media").map((item) => item.locator.startMs); const evidenceId = input.evidence!.items[0]!.id; return { abstract: "Visual summary", abstractEvidence: [{ evidenceId }], sections: [], cards: [] }; } },
+      outputAdapter: { async publish() { return { sourceNote: path.join(vaultPath, "source.md"), cards: [], retainedAttachments: [], verified: true }; } },
+    } });
+    try {
+      const job = await runtime.service.create("local", "visual", { summaryInstructions: "Explain the visual workflow", obsidian: { project: "Inbox", tags: [] }, screenshots: { policy: "key", maxCount: 2 }, visualRetrieval: { mode: "required", query: "export chart" } }, new AbortController().signal);
+      await runtime.worker.runOnce(new AbortController().signal);
+      expect(runtime.service.get(job.id)).toMatchObject({ state: "completed" });
+      expect(summaryFrames).toEqual([12_000]);
+      expect(summaryVisualTimes).toEqual([12_000, 12_000]);
+    } finally { runtime.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("completes Baidu text acquisition through bundled runtime and verified Obsidian publication", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "mscs-runtime-baidu-")); const cacheRoot = path.join(root, "cache"); const vaultPath = path.join(root, "vault"); mkdirSync(cacheRoot); mkdirSync(vaultPath);
     writeFileSync(path.join(root, "mscs.config.yaml"), [`cacheRoot: ${JSON.stringify(cacheRoot)}`, "obsidian:", `  vaultPath: ${JSON.stringify(vaultPath)}`, "models:", "  transcription: { provider: openai, model: t }", "  vision: { provider: openai, model: v }", "  summary: { provider: openai, model: s }", "connectors:", "  obsidian: { enabled: true }", ""].join("\n"));

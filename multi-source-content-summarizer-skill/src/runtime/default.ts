@@ -40,6 +40,7 @@ import { WebConnector } from "../sources/web/connector.js";
 import { XConnector } from "../sources/x/connector.js";
 import { LocalFileConnector } from "../sources/local/connector.js";
 import { parseTimedSubtitles } from "../sources/subtitles.js";
+import { selectVisualEvidence } from "../visual/retrieval.js";
 import { renameDirectoryWithRetry } from "./files.js";
 
 type Environment = Readonly<Record<string, string | undefined>>;
@@ -162,9 +163,28 @@ function pipeline(config: AppConfig, repository: JobRepository, sourceConnectors
           ? { ocrEngine: dependencies.documentOcrEngine ?? createTesseractCliOcrEngine() }
           : {}),
       });
-      return {
-        summary: await provider.summarize({ source, transcript, frames, evidence, ...(sourceText ? { sourceText } : {}), instructions: request.summaryInstructions, signal }),
+      const visual = selectVisualEvidence({
+        source,
+        request,
+        frames,
+        transcript,
         evidence,
+        config: config.processing.visualRetrieval,
+      });
+      const result = await provider.summarize({
+        source,
+        transcript,
+        frames: visual.frames,
+        evidence: visual.evidence,
+        ...(sourceText ? { sourceText } : {}),
+        instructions: request.summaryInstructions,
+        signal,
+      });
+      return {
+        summary: visual.processingNote
+          ? { ...result, processingNotes: [...(result.processingNotes ?? []), visual.processingNote] }
+          : result,
+        evidence: visual.evidence,
         ...(sourceText ? { sourceText } : {}),
       };
     },
