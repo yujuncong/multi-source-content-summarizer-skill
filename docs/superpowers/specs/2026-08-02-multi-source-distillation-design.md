@@ -12,7 +12,7 @@
 
 为解决这一问题，单来源作业在其摘要已通过证据验证后，额外持久化一个受限 `SourceSnapshot`：来源描述、作业版本哈希、完整单来源 `SummaryResult`，以及该摘要实际引用到的 `EvidenceItem` 子集。快照中的文本只保留已获允许的短引文和定位信息；不保留原始媒体、完整转录、未引用帧、原始本地路径、凭据或签名 URL。快照写入 SQLite，独立于临时缓存的清理生命周期。
 
-历史作业若没有合格快照，仍保持其已完成状态，但不能加入集合；用户须在 Phase 2 发布后创建同一来源的新版本作业。此规则避免悄悄重下载或伪造证据。
+历史作业若没有合格快照，仍保持其已完成状态。用户选择 `fail-fast` 时，这类作业不能加入集合；选择默认 `continue-with-missing` 时，它可作为明确标注的缺失成员加入，但集合至少还必须有一个合格快照。用户可在 Phase 2 发布后创建同一来源的新版本作业来获得可蒸馏内容。此规则避免悄悄重下载或伪造证据。
 
 ## 范围
 
@@ -49,7 +49,7 @@
   -> Obsidian 集合笔记、主题卡片、可选候选 Skill
 ```
 
-`SourceSnapshot` 以 `jobId` 唯一，并包含 `snapshotHash`。它只在单来源摘要的每条引用都能解析为快照内真实证据时写入。集合创建时固定 `{jobId, versionHash, snapshotHash}`；后来同一来源创建了新作业，不会改变旧集合。
+`SourceSnapshot` 以 `jobId` 唯一，并包含 `snapshotHash`。它只在单来源摘要的每条引用都能解析为快照内真实证据时写入。集合创建时固定 `{jobId, versionHash, snapshotHash}`；对于默认策略中快照缺失的已完成作业，则固定 `{jobId, versionHash, snapshotHash: null, missingCode}`。后来同一来源创建了新作业，不会改变旧集合。
 
 `ContentCollection` 采用独立状态机：`queued -> distilling -> synthesizing -> publishing -> completed`，以及 `failed`、`cancelled`。它拥有独立租约、重试、错误摘要、阶段检查点和发布回执，不能改变来源作业的状态或清理策略。默认失败策略是 `continue-with-missing`：可用来源继续处理，并在最终产物中列出缺失来源；`fail-fast` 则在任一来源不可用时终止集合。
 
@@ -91,7 +91,7 @@
 
 ## 安全、错误与验收
 
-- 任何集合成员必须存在、为 `completed`、拥有被验证的快照，且由调用者显式提供；否则返回 `COLLECTION_SOURCE_MISSING` 或 `COLLECTION_SOURCE_SNAPSHOT_UNAVAILABLE`。
+- 任何集合成员必须存在、为 `completed`，且由调用者显式提供；`fail-fast` 要求全部拥有被验证的快照，`continue-with-missing` 仅允许快照缺失成员以公开失败码记录，并且必须至少有一个可用快照。否则返回 `COLLECTION_SOURCE_MISSING`、`COLLECTION_SOURCE_SNAPSHOT_UNAVAILABLE` 或 `COLLECTION_NO_USABLE_SOURCES`。
 - 所有模型输出、缓存和 MCP 输入均由 Zod 严格校验；未知字段、错误的 UUID、失效的证据 ID、跨来源证据 ID 或无证据结论一律拒绝。
 - `continue-with-missing` 只能记录可公开的失败码与来源 ID，不泄露原始错误、路径或凭据；`fail-fast` 不发布部分结果。
 - 候选 Skill 的目标目录、slug、引用文本和 manifest 都进行边界/哈希检查；它不能写入技能安装目录或现有活动 Skill。

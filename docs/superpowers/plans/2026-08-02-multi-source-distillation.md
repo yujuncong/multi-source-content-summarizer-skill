@@ -11,7 +11,7 @@
 ## Global Constraints
 
 - 不安装或启用第三方 Skill、插件、仓库、Python、CUDA、向量数据库或常驻模型服务。
-- 集合只能接收调用者显式给出的、completed 且带合格 SourceSnapshot 的作业 ID；绝不搜索、抓取、刷新或扩大来源范围。
+- 集合只能接收调用者显式给出的 completed 作业 ID；默认 continue-with-missing 可把无快照作业记录为缺失成员，但至少必须有一个合格 SourceSnapshot；fail-fast 要求全部成员都有快照。绝不搜索、抓取、刷新或扩大来源范围。
 - 快照、模型输入、MCP 输出、Obsidian、日志和 Git 中禁止出现本地绝对路径、凭据、签名 URL、原始下载 URL 或完整临时媒体。
 - SourceSnapshot 只保留单来源摘要实际引用的 EvidenceItem；原始媒体、完整转录、未引用帧和工作检查点仍由既有清理流程删除。
 - 每条最终结论、知识卡片和候选 Skill 原则至少引用一个真实、同来源的 evidenceId；model-derived 证据不能单独支撑事实型结论。
@@ -202,7 +202,8 @@ CREATE TABLE IF NOT EXISTS collections (
 CREATE TABLE IF NOT EXISTS collection_members (
   collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
   ordinal INTEGER NOT NULL, job_id TEXT NOT NULL REFERENCES jobs(id),
-  version_hash TEXT NOT NULL, snapshot_hash TEXT NOT NULL,
+  version_hash TEXT NOT NULL, snapshot_hash TEXT,
+  source_json TEXT NOT NULL, missing_code TEXT,
   PRIMARY KEY (collection_id, job_id), UNIQUE (collection_id, ordinal)
 );
 CREATE TABLE IF NOT EXISTS source_distillations (
@@ -237,7 +238,7 @@ private ownedUpdate(id: string, token: string, sql: string, ...args: unknown[]):
 }
 ~~~
 
-create 必须在一个 SQLite transaction 内读取每个 jobs.state='completed' 的 snapshot，验证保存的 versionHash 与作业一致，按 jobId 排序写入成员，并在相同 collection_key 已存在时返回原记录。任何缺失项应抛出不含路径的 COLLECTION_SOURCE_MISSING 或 COLLECTION_SOURCE_SNAPSHOT_UNAVAILABLE。
+create 必须在一个 SQLite transaction 内读取每个 jobs.state='completed' 的 snapshot，验证保存的 versionHash 与作业一致，按 jobId 排序写入成员，并在相同 collection_key 已存在时返回原记录。作业不存在或未完成时抛出不含路径的 COLLECTION_SOURCE_MISSING；快照缺失时 fail-fast 抛出 COLLECTION_SOURCE_SNAPSHOT_UNAVAILABLE，而 continue-with-missing 写入 snapshot_hash 为 NULL、source_json 和 missing_code。若没有任何可用快照，抛出 COLLECTION_NO_USABLE_SOURCES。
 
 - [ ] **Step 5: 增加篡改缓存、跨集合成员变更、失败重试和租约丢失测试。**
 
@@ -884,11 +885,10 @@ it("continues with a missing snapshot only under the explicit default policy", a
   expect(note).toContain("COLLECTION_SOURCE_SNAPSHOT_UNAVAILABLE");
   expect(note).not.toContain(cacheRoot);
 
-  const strict = await createCollection("fail-fast", missingJobId, "strict-comparison");
-  await expect(drainWorker(runtime.worker)).rejects.toMatchObject({
+  await expect(createCollection("fail-fast", missingJobId, "strict-comparison")).rejects.toMatchObject({
     code: "COLLECTION_SOURCE_SNAPSHOT_UNAVAILABLE",
   });
-  expect(existsSync(strict.collectionNote)).toBe(false);
+  expect(readdirSync(collectionsDirectory).filter((name) => name.includes("strict-comparison"))).toEqual([]);
 });
 ~~~
 
