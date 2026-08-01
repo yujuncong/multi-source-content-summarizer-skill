@@ -337,8 +337,19 @@ export interface CollectionConflict {
   }>;
 }
 
+export interface CollectionKnowledgeCard {
+  slug: string;
+  title: string;
+  summary: string;
+  body: string;
+  links: string[];
+  provenance: "extracted" | "inferred" | "ambiguous";
+  evidence: CollectionEvidenceReference[];
+}
+
 export interface CollectionSynthesis {
   abstract: string;
+  abstractEvidence: CollectionEvidenceReference[];
   agreements: CollectionAgreement[];
   conflicts: CollectionConflict[];
   sections: Array<{
@@ -346,7 +357,7 @@ export interface CollectionSynthesis {
     body: string;
     evidence: CollectionEvidenceReference[];
   }>;
-  cards: KnowledgeCard[];
+  cards: CollectionKnowledgeCard[];
   processingNotes: ProcessingNote[];
 }
 
