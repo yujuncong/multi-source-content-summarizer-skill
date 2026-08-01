@@ -52,9 +52,16 @@ processing:
   transcription:
     wordTimestamps: optional
     diarization: disabled
+  visualRetrieval:
+    autoEnabled: true
+    maxEntries: 200
+    maxResults: 12
+    intentTerms: [screen, screenshot, ui, interface, chart, diagram, demo, procedure, 画面, 界面, 图表, 流程, 步骤, 演示, 操作, 截图]
 ```
 
-`wordTimestamps: optional` requests provider-native word timing when supported and safely falls back to segment timing when the selected transcription endpoint does not support that modality. Diarization is disabled; when an injected trusted provider supplies speakers, only anonymous labels such as `SPEAKER_01` are accepted. `mscs doctor --json` reports these choices and probes Tesseract only when image OCR is optional.
+`wordTimestamps: optional` requests provider-native word timing when supported and safely falls back to segment timing when the selected transcription endpoint does not support that modality. Diarization is disabled; when an injected trusted provider supplies speakers, only anonymous labels such as `SPEAKER_01` are accepted. `mscs doctor --json` reports these choices, the bounded in-memory visual retrieval limits, and probes Tesseract only when image OCR is optional.
+
+Visual retrieval is a local, temporary evidence-selection step—not VideoRAG. A job may set `visualRetrieval.mode` to `disabled`, `auto`, or `required`, with an optional bounded `query`. `auto` runs only for an authorized video with usable screenshots and a configured visual-intent term in the instructions or query; `required` rejects a request with screenshot policy `none` and fails safely when no authorized frames exist. The index is rebuilt from the current job's frame/OCR/transcript checkpoints during summarization, is never written to SQLite or a vector database, and is removed with the job cache. Only matched current-source frame/OCR evidence is supplied to the summary model.
 
 ## Start the system
 
@@ -121,7 +128,7 @@ Detailed least-privilege setup and troubleshooting are in [the setup reference](
 
 Each completed source produces `Sources/*.md`, `Cards/*.md`, and content-hashed `attachments/evidence-*` inside the authorized vault (or staging root). Notes distinguish synthesis from provenance, preserve timestamp links, embed retained screenshots, and add only validated bidirectional card links. Existing notes are replaced only for the same stable source identity and are verified byte-for-byte before success is recorded.
 
-Every model-selected citation is resolved by the host from a stable `evidenceId`; the model cannot invent page numbers, timestamps, quotes, speakers, or local paths. Typical rendered citations look like:
+Every model-selected citation is resolved by the host from a stable `evidenceId`; the model cannot invent page numbers, timestamps, quotes, speakers, or local paths. For an `auto` or `required` visual retrieval job, only its retrieved current-source frames and OCR evidence enter the summary prompt; the retained screenshot is still governed by the cited `evidenceId`. Typical rendered citations look like:
 
 ```markdown
 - ev\_0123456789abcdef0123456789abcdef · 第 1 页 · pdf\-p1\-b1 · 引文: source text
