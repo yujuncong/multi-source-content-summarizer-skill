@@ -59,6 +59,7 @@ describe("turnkey runtime", () => {
 
     expect(runtime.service).toBeDefined();
     expect(runtime.worker).toBeDefined();
+    expect(runtime.collections).toBeDefined();
     expect(runtime.digest).toBeUndefined();
     runtime.close();
   });

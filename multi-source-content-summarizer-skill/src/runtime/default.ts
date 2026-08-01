@@ -68,6 +68,22 @@ function lazyClient(config: AppConfig, capability: "transcription" | "vision" | 
   };
 }
 
+type ResponsesClient = {
+  responses: {
+    create(body: Record<string, unknown>, options?: { signal?: AbortSignal; timeout?: number }): Promise<unknown>;
+  };
+};
+
+function lazyResponsesClient(factory: ReturnType<typeof lazyClient>): ResponsesClient {
+  return {
+    responses: {
+      async create(body, options) {
+        return factory().client.responses.create(body as never, options as never) as Promise<unknown>;
+      },
+    },
+  };
+}
+
 async function removeOwnedDirectory(jobDir: string, target: string): Promise<void> {
   try {
     const root = await realpath(jobDir); const lexical = path.resolve(target); const stats = await lstat(lexical); const resolved = await realpath(lexical); const relative = path.relative(root, resolved);
@@ -178,15 +194,16 @@ export async function createMscsRuntime(options: DefaultRuntimeOptions = {}): Pr
   const workerId = options.worker?.workerId ?? `worker-${process.pid}`;
   const jobWorker = new JobWorker({ repository, snapshotRepository: collectionRepository, cacheRoot: config.cacheRoot, pipeline: pipeline(config, repository, sourceConnectors, options.dependencies), workerId, ...(options.worker?.retry ? { retry: options.worker.retry } : {}), ...(options.worker?.crashHook ? { crashHook: options.worker.crashHook } : {}), ...(options.worker?.leaseMs ? { leaseMs: options.worker.leaseMs } : {}) });
   const collectionOutput = config.connectors?.obsidian?.enabled === false ? undefined : createCollectionOutputAdapter({ vaultPath: config.obsidian.vaultPath, staging: true });
+  const collectionResponses = lazyResponsesClient(lazyClient(config, "summary"));
   const collectionWorker = collectionOutput
     ? new CollectionWorker({
       repository: collectionRepository,
       distiller: new OpenAiSourceDistiller({
-        client: lazyClient(config, "summary")().client,
+        client: collectionResponses,
         model: config.models.summary.model,
         providerFingerprint: `${config.models.summary.provider}:${config.models.summary.baseUrl ?? "https://api.openai.com/v1"}:${config.models.summary.model}`,
       }),
-      synthesizer: new OpenAiCollectionSynthesizer({ client: lazyClient(config, "summary")().client, model: config.models.summary.model }),
+      synthesizer: new OpenAiCollectionSynthesizer({ client: collectionResponses, model: config.models.summary.model }),
       output: collectionOutput,
       candidateWriter: new SkillCandidateWriter({ vaultPath: config.obsidian.vaultPath, staging: true }),
       workerId: `${workerId}-collections`,
