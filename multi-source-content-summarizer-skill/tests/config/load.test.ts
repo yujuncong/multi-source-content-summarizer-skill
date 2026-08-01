@@ -15,15 +15,28 @@ const validConfig = {
 };
 
 describe("parseConfig", () => {
-  it("defaults to built-in documents, optional word timestamps, and disabled diarization", () => {
-    expect(parseConfig(validConfig).processing).toEqual({
+  it("defaults to bounded visual retrieval alongside built-in document and transcription processing", () => {
+    expect(parseConfig(validConfig).processing).toMatchObject({
       documents: {
         provider: "builtin",
         complexLayoutFallback: "disabled",
         imageOcr: "optional",
       },
       transcription: { wordTimestamps: "optional", diarization: "disabled" },
+      visualRetrieval: {
+        autoEnabled: true,
+        maxEntries: 200,
+        maxResults: 12,
+        intentTerms: expect.arrayContaining(["chart", "界面"]),
+      },
     });
+  });
+
+  it("rejects visual retrieval result limits that exceed the bounded index", () => {
+    expect(() => parseConfig({
+      ...validConfig,
+      processing: { visualRetrieval: { maxEntries: 4, maxResults: 5 } },
+    })).toThrow(/maxResults.*maxEntries/i);
   });
 
   it("rejects unknown external processing providers", () => {

@@ -15,12 +15,21 @@ const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine((value) => {
   const parsed = new Date(`${value}T00:00:00.000Z`); return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
 }, "Invalid calendar date");
 const inspectSchema = z.object({ kind: sourceKind, source: z.string().min(1).max(8_192) }).strict();
+const visualRetrievalSchema = z.object({
+  mode: z.enum(["disabled", "auto", "required"]),
+  query: z.string().trim().min(1).max(2_000).optional(),
+}).strict();
 const jobRequestSchema = z.object({
   summaryInstructions: z.string().trim().min(1).max(8_192),
   obsidian: z.object({ project: z.string().trim().min(1).max(256), tags: z.array(z.string().trim().min(1).max(64)).max(64).transform((tags) => [...new Set(tags)].sort()) }).strict(),
   screenshots: z.object({ policy: z.enum(["none", "key", "dense"]), maxCount: z.number().int().min(0).max(24) }).strict().superRefine((value, context) => { if ((value.policy === "none") !== (value.maxCount === 0)) context.addIssue({ code: "custom", message: "none requires zero screenshots; enabled policies require a positive maximum" }); }),
+  visualRetrieval: visualRetrievalSchema.optional(),
   sourceVersionHint: z.string().trim().min(1).max(512).optional(),
-}).strict().transform((request) => ({ ...request, summaryInstructions: request.summaryInstructions.replace(/\r\n/g, "\n"), obsidian: { project: request.obsidian.project, tags: request.obsidian.tags } }));
+}).strict().superRefine((value, context) => {
+  if (value.visualRetrieval?.mode === "required" && value.screenshots.policy === "none") {
+    context.addIssue({ code: "custom", path: ["visualRetrieval"], message: "required visual retrieval requires screenshots" });
+  }
+}).transform((request) => ({ ...request, summaryInstructions: request.summaryInstructions.replace(/\r\n/g, "\n"), obsidian: { project: request.obsidian.project, tags: request.obsidian.tags } }));
 const createSchema = inspectSchema.extend({ request: jobRequestSchema }).strict();
 const idSchema = z.object({ jobId: identifier }).strict();
 const listSchema = z.object({ state: jobState.optional(), limit: z.number().int().min(1).max(50).default(20), cursor: z.string().regex(/^\d{1,7}$/).optional() }).strict();

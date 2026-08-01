@@ -28,6 +28,7 @@ export interface DoctorConfig {
   processing?: {
     documents: { provider: "builtin"; complexLayoutFallback: "disabled"; imageOcr: "disabled" | "optional" };
     transcription: { wordTimestamps: "disabled" | "optional"; diarization: "disabled" };
+    visualRetrieval?: { autoEnabled: boolean; maxEntries: number; maxResults: number; intentTerms: readonly string[] };
   };
   connectors?: Partial<Record<ConnectorName, { enabled: boolean; [key: string]: unknown }>>;
   obsidian?: { vaultPath: string };
@@ -361,6 +362,12 @@ export async function runDoctor(
     documents: { provider: "builtin" as const, complexLayoutFallback: "disabled" as const, imageOcr: "optional" as const },
     transcription: { wordTimestamps: "optional" as const, diarization: "disabled" as const },
   };
+  const visualRetrieval = processing.visualRetrieval ?? {
+    autoEnabled: true,
+    maxEntries: 200,
+    maxResults: 12,
+    intentTerms: [],
+  };
   entries.push(Promise.resolve(fixedEntry("processing:documents:builtin", "available", "built-in bounded document parsing is available")));
   entries.push(Promise.resolve(fixedEntry("processing:complex-layout-fallback", "disabled", "disabled by security policy")));
   entries.push(Promise.resolve(fixedEntry(
@@ -369,6 +376,11 @@ export async function runDoctor(
     processing.transcription.wordTimestamps === "optional" ? "optional provider-native word timestamps with safe fallback" : "disabled",
   )));
   entries.push(Promise.resolve(fixedEntry("processing:diarization", "disabled", "disabled by security policy")));
+  entries.push(Promise.resolve(fixedEntry(
+    "processing:visual-retrieval",
+    "available",
+    `bounded in-memory visual retrieval is available (max ${visualRetrieval.maxEntries} scenes, ${visualRetrieval.maxResults} results; auto ${visualRetrieval.autoEnabled ? "enabled" : "disabled"})`,
+  )));
   entries.push(optionalBinaryEntry(
     "processing:image-ocr",
     processing.documents.imageOcr === "optional",

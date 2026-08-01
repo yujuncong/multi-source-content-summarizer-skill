@@ -76,6 +76,25 @@ describe("runDoctor", () => {
     expect(probes.binary).not.toHaveBeenCalledWith("whisperx", expect.anything(), expect.anything(), expect.anything());
   });
 
+  it("reports bounded in-memory visual retrieval without requiring a VideoRAG service", async () => {
+    const report = await runDoctor({
+      models: { transcription: { model: "a" }, vision: { model: "b" }, summary: { model: "c" } },
+      connectors: {},
+      processing: {
+        documents: { provider: "builtin", complexLayoutFallback: "disabled", imageOcr: "optional" },
+        transcription: { wordTimestamps: "optional", diarization: "disabled" },
+        visualRetrieval: { autoEnabled: true, maxEntries: 200, maxResults: 12, intentTerms: ["chart"] },
+      },
+      secrets: {},
+    }, fakeProbes());
+
+    expect(report).toContainEqual(expect.objectContaining({
+      capability: "processing:visual-retrieval",
+      status: "available",
+      message: expect.stringContaining("200"),
+    }));
+  });
+
   it("always probes FFmpeg and ffprobe because the local media connector is bundled", async () => {
     const calls: string[] = []; const probes = fakeProbes(); probes.binary = async (binary) => { calls.push(binary); return { ok: true, verified: true }; };
     const report = await runDoctor({ models: { transcription: { model: "a" }, vision: { model: "b" }, summary: { model: "c" } }, connectors: {}, secrets: {} }, probes);

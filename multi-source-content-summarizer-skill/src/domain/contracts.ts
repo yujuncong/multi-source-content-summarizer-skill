@@ -29,7 +29,15 @@ export interface JobRequest {
   summaryInstructions: string;
   obsidian: { project: string; tags: string[] };
   screenshots: { policy: "none" | "key" | "dense"; maxCount: number };
+  visualRetrieval?: VisualRetrievalRequest;
   sourceVersionHint?: string;
+}
+
+export type VisualRetrievalMode = "disabled" | "auto" | "required";
+
+export interface VisualRetrievalRequest {
+  mode: VisualRetrievalMode;
+  query?: string;
 }
 
 export interface TranscriptSegment {

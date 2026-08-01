@@ -13,6 +13,11 @@ const modelConfigSchema = z
 
 const aiProviderSchema = z.string().trim().pipe(z.enum(["openai", "openai-compatible"]));
 
+const defaultVisualIntentTerms = [
+  "screen", "screenshot", "ui", "interface", "chart", "diagram", "demo", "demonstration", "procedure", "step",
+  "画面", "界面", "图表", "流程", "步骤", "演示", "操作", "截图",
+];
+
 const aiConfigSchema = z
   .object({
     provider: aiProviderSchema.optional(),
@@ -46,6 +51,21 @@ const processingConfigSchema = z.object({
     wordTimestamps: "optional",
     diarization: "disabled",
   }),
+  visualRetrieval: z.object({
+    autoEnabled: z.boolean().default(true),
+    maxEntries: z.number().int().min(1).max(2_000).default(200),
+    maxResults: z.number().int().min(1).max(24).default(12),
+    intentTerms: z.array(z.string().trim().min(1).max(64)).min(1).max(64).default(defaultVisualIntentTerms),
+  }).strict().superRefine((value, context) => {
+    if (value.maxResults > value.maxEntries) {
+      context.addIssue({ code: "custom", path: ["maxResults"], message: "maxResults must not exceed maxEntries" });
+    }
+  }).default({
+    autoEnabled: true,
+    maxEntries: 200,
+    maxResults: 12,
+    intentTerms: defaultVisualIntentTerms,
+  }),
 }).strict().default({
   documents: {
     provider: "builtin",
@@ -55,6 +75,12 @@ const processingConfigSchema = z.object({
   transcription: {
     wordTimestamps: "optional",
     diarization: "disabled",
+  },
+  visualRetrieval: {
+    autoEnabled: true,
+    maxEntries: 200,
+    maxResults: 12,
+    intentTerms: defaultVisualIntentTerms,
   },
 });
 
