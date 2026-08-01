@@ -267,6 +267,7 @@ export interface ContentCollectionRequest {
   summaryInstructions: string;
   obsidian: { project: string; tags: string[] };
   missingSourcePolicy?: MissingSourcePolicy;
+  candidateSkill?: { slug: string };
 }
 
 export type CollectionMember =

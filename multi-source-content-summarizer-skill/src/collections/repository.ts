@@ -122,6 +122,7 @@ function toPersistedRequest(request: ContentCollectionRequest): ContentCollectio
     summaryInstructions: request.summaryInstructions,
     obsidian: { project: request.obsidian.project, tags: [...request.obsidian.tags] },
     missingSourcePolicy,
+    ...(request.candidateSkill ? { candidateSkill: { slug: request.candidateSkill.slug } } : {}),
   };
 }
 

@@ -8,12 +8,14 @@ import type {
 import { AppError } from "../domain/errors.js";
 import { CachedSourceDistiller, type CacheKeySourceDistiller } from "./distiller.js";
 import type { ClaimedCollection, CollectionRecord, CollectionRepository } from "./repository.js";
+import type { SkillCandidateWriter } from "../skills/candidate-writer.js";
 
 export interface CollectionWorkerOptions {
   repository: CollectionRepository;
   distiller: CacheKeySourceDistiller;
   synthesizer: CollectionSynthesizer;
   output: CollectionOutputAdapter;
+  candidateWriter?: Pick<SkillCandidateWriter, "write">;
   workerId: string;
   leaseMs?: number;
   retry?: { maxAttempts?: number; baseDelayMs?: number };
@@ -141,7 +143,13 @@ export class CollectionWorker {
         repository.assertOwnership(claimed.id, claimed.claimToken);
         if (!result.verified) throw new AppError({ code: "COLLECTION_PUBLISH_UNVERIFIED", retryable: false, publicMessage: "Published collection output could not be verified" });
         receipt = result;
-        repository.putStageOwned(claimed.id, claimed.claimToken, "publish_receipt", { receipt: result });
+        let candidate: Awaited<ReturnType<SkillCandidateWriter["write"]>> | undefined;
+        if (claimed.request.candidateSkill) {
+          if (!this.options.candidateWriter) throw new AppError({ code: "SKILL_CANDIDATE_UNAVAILABLE", retryable: false, publicMessage: "Skill candidate output is not configured" });
+          candidate = await this.options.candidateWriter.write({ project: claimed.request.obsidian.project, slug: claimed.request.candidateSkill.slug, collectionId: claimed.id, members, synthesis, signal });
+          if (!candidate.verified) throw new AppError({ code: "SKILL_CANDIDATE_VERIFY_FAILED", retryable: false, publicMessage: "Skill candidate output could not be verified" });
+        }
+        repository.putStageOwned(claimed.id, claimed.claimToken, "publish_receipt", { receipt: result, ...(candidate ? { candidate } : {}) });
       }
       if (!receipt.verified) throw new AppError({ code: "COLLECTION_PUBLISH_UNVERIFIED", retryable: false, publicMessage: "Published collection output could not be verified" });
       return repository.transitionOwned(claimed.id, claimed.claimToken, "completed");
