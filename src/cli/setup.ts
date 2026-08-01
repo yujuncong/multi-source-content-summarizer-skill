@@ -26,6 +26,10 @@ export interface SetupProbes {
 
 export interface SetupResult {
   models: Record<ModelCapability, ModelSelection>;
+  processing: {
+    documents: { provider: "builtin"; complexLayoutFallback: "disabled"; imageOcr: "optional" };
+    transcription: { wordTimestamps: "optional"; diarization: "disabled" };
+  };
   connectors: {
     baidu: { enabled: boolean; authMode?: "oauth2-access-token" };
     x: { enabled: boolean; authMode?: "oauth2-pkce-user" };
@@ -93,6 +97,7 @@ export async function runSetup(
     vision: await selectModel(io, probes, "vision", options),
     summary: await selectModel(io, probes, "summary", options),
   };
+  await io.inform?.("Docling and WhisperX are unavailable under the current security policy. Setup will use built-in document parsing, optional Tesseract OCR, and optional provider-native word timestamps; blocked binaries will not be installed.");
   const secrets: Record<string, string> = {};
   const sharedAiKey = await askYesNo(io, "Use one shared API key for transcription, vision, and summary?", options);
   if (sharedAiKey) secrets.aiApiKey = await askSecretRequired(io, "Shared AI API key (stored in environment only)", options);
@@ -141,7 +146,14 @@ export async function runSetup(
   const targetId = feishuEnabled ? await askRequired(io, "Feishu chat_id or open_id target", options) : undefined;
   const feishu = feishuEnabled ? { enabled: true, authMode: feishuMode as "app-bot" | "lark-cli-user", ...(appId ? { appId } : {}), targetType: targetType as "chat_id" | "open_id", targetId, schedule: "0 10 * * *" as const, timezone: "Asia/Shanghai" as const } : { enabled: false };
 
-  const result = { models, connectors: { baidu, x, bilibili, obsidian, feishu } } as SetupResult;
+  const result = {
+    models,
+    processing: {
+      documents: { provider: "builtin", complexLayoutFallback: "disabled", imageOcr: "optional" },
+      transcription: { wordTimestamps: "optional", diarization: "disabled" },
+    },
+    connectors: { baidu, x, bilibili, obsidian, feishu },
+  } as SetupResult;
   Object.defineProperty(result, "secrets", {
     value: Object.freeze(secrets),
     enumerable: false,

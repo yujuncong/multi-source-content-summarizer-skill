@@ -7,11 +7,13 @@ import { parseConfig } from "../../src/config/load.js";
 import { createTranscriptionProvider } from "../../src/ai/transcription.js";
 import { createVisionProvider } from "../../src/ai/vision.js";
 import { createSummaryProvider } from "../../src/ai/summary.js";
-import type { SourceDescriptor } from "../../src/domain/contracts.js";
+import type { EvidenceBundle, SourceDescriptor } from "../../src/domain/contracts.js";
+import { createEvidenceItem } from "../../src/evidence/model.js";
 
 const source: SourceDescriptor = { kind: "web", contentId: "video-1", title: "Demo", canonicalUrl: "https://example.test/v/1", canProcess: true, media: "video" };
 const ev = (value: { timestampMs?: number; framePath?: string; sourceQuote?: string }) => ({ timestampMs: value.timestampMs ?? null, framePath: value.framePath ?? null, sourceQuote: value.sourceQuote ?? null });
 const grounded = (evidence = ev({ timestampMs: 0 })) => ({ abstract: "x", abstractEvidence: [evidence], sections: [{ title: "x", body: "x", evidence: [evidence] }], cards: [] });
+const groundedById = (evidenceId: string, evidence: Record<string, unknown> = { evidenceId }) => ({ abstract: "x", abstractEvidence: [evidence], sections: [{ title: "x", body: "x", evidence: [{ evidenceId }] }], cards: [] });
 
 describe("AI providers", () => {
   it("builds independent OpenAI-compatible clients without exposing keys", () => {
@@ -43,9 +45,92 @@ describe("AI providers", () => {
     const provider = createTranscriptionProvider({ client: { audio: { transcriptions: { create } } }, model: "speech-model", maxChunkBytes: 48 });
     const result = await provider.transcribe({ mediaPath, signal: new AbortController().signal });
     expect(create).toHaveBeenCalledTimes(2);
-    expect(create.mock.calls[0]?.[0]).toMatchObject({ model: "speech-model", response_format: "verbose_json", timestamp_granularities: ["segment"] });
+    expect(create.mock.calls[0]?.[0]).toMatchObject({ model: "speech-model", response_format: "verbose_json", timestamp_granularities: ["segment", "word"] });
     expect(create.mock.calls[0]?.[0].file).toBeInstanceOf(File);
-    expect(result).toEqual([{ startMs: 0, endMs: 1000, text: "one" }, { startMs: 1000, endMs: 1500, text: "two" }]);
+    expect(result).toEqual([
+      { startMs: 0, endMs: 1000, text: "one", alignment: "unavailable" },
+      { startMs: 1000, endMs: 1500, text: "two", alignment: "unavailable" },
+    ]);
+  });
+
+  it("offsets word timestamps across chunks and anonymizes provider speaker labels", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "mscs-word-time-"));
+    const mediaPath = path.join(dir, "clip.wav");
+    const wav = Buffer.alloc(52); wav.write("RIFF", 0); wav.writeUInt32LE(44, 4); wav.write("WAVEfmt ", 8); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22); wav.writeUInt32LE(16_000, 24); wav.writeUInt32LE(32_000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write("data", 36); wav.writeUInt32LE(8, 40);
+    await writeFile(mediaPath, wav);
+    const create = vi
+      .fn()
+      .mockResolvedValueOnce({
+        duration: 2,
+        segments: [{ start: 0, end: 2, text: "first" }],
+        words: [{ start: 0.5, end: 1, word: "first", probability: 0.9 }],
+      })
+      .mockResolvedValueOnce({
+        duration: 2,
+        segments: [{ start: 0, end: 2, text: "second", speaker: "speaker-7" }],
+        words: [{ start: 0.25, end: 1, word: "second" }],
+      });
+    const provider = createTranscriptionProvider({
+      client: { audio: { transcriptions: { create } } },
+      model: "speech-model",
+      maxChunkBytes: 48,
+    });
+
+    const result = await provider.transcribe({
+      mediaPath,
+      signal: new AbortController().signal,
+    });
+
+    expect(result[0]).toMatchObject({
+      alignment: "native",
+      words: [{ startMs: 500, endMs: 1000, text: "first", confidence: 0.9 }],
+    });
+    expect(result[1]).toMatchObject({
+      startMs: 2_000,
+      endMs: 4_000,
+      speaker: "SPEAKER_01",
+      alignment: "native",
+      words: [{ startMs: 2_250, endMs: 3_000, text: "second" }],
+    });
+  });
+
+  it("keeps valid segment timing when words are absent or malformed", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "mscs-segment-only-"));
+    const mediaPath = path.join(dir, "clip.bin");
+    await writeFile(mediaPath, "audio");
+    const create = vi.fn().mockResolvedValue({
+      segments: [{ start: 0, end: 1, text: "segment only" }],
+      words: [{ start: 0, end: -1, word: "broken" }],
+    });
+
+    const result = await createTranscriptionProvider({
+      client: { audio: { transcriptions: { create } } },
+      model: "speech-model",
+    }).transcribe({ mediaPath, signal: new AbortController().signal });
+
+    expect(result).toEqual([
+      expect.objectContaining({ alignment: "unavailable", text: "segment only" }),
+    ]);
+  });
+
+  it("retries once with segment granularity only when word granularity is unsupported", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "mscs-word-fallback-"));
+    const mediaPath = path.join(dir, "clip.bin");
+    await writeFile(mediaPath, "audio");
+    const create = vi
+      .fn()
+      .mockRejectedValueOnce({ status: 400 })
+      .mockResolvedValueOnce({ segments: [{ start: 0, end: 1, text: "fallback" }] });
+
+    const result = await createTranscriptionProvider({
+      client: { audio: { transcriptions: { create } } },
+      model: "speech-model",
+    }).transcribe({ mediaPath, signal: new AbortController().signal });
+
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[0]?.[0].timestamp_granularities).toEqual(["segment", "word"]);
+    expect(create.mock.calls[1]?.[0].timestamp_granularities).toEqual(["segment"]);
+    expect(result[0]).toMatchObject({ text: "fallback", alignment: "unavailable" });
   });
 
   it("keeps every bounded WAV upload independently decodable", async () => {
@@ -128,6 +213,106 @@ describe("AI providers", () => {
     const create = vi.fn().mockResolvedValue({ output_text: JSON.stringify(grounded(fakeQuote)) });
     const provider = createSummaryProvider({ client: { responses: { create } }, model: "m" });
     await expect(provider.summarize({ source, transcript: [{ startMs: 0, endMs: 10, text: "real words" }], frames: [], sourceText: "more real words", signal: new AbortController().signal })).rejects.toMatchObject({ code: "AI_EVIDENCE_INVALID" });
+  });
+
+  it("resolves a supplied evidence ID to trusted page, block, and quote fields", async () => {
+    const item = createEvidenceItem({
+      sourceId: "web:video-1@hash:one",
+      kind: "document-paragraph",
+      text: "trusted text",
+      locator: { type: "document", pageNumber: 3, blockId: "pdf-p3-b2" },
+      provenance: "original",
+    });
+    const evidence: EvidenceBundle = {
+      sourceId: item.sourceId,
+      items: [
+        item,
+        createEvidenceItem({
+          sourceId: item.sourceId,
+          kind: "frame",
+          locator: { type: "media", startMs: 1000, frameId: "frame-0001" },
+          provenance: "extracted",
+          retainedAssetPath: "C:\\private\\job\\frame-1000.jpg",
+        }),
+      ],
+      degraded: [{ code: "OCR_OPTIONAL", message: "OCR was unavailable" }],
+    };
+    const create = vi.fn().mockResolvedValue({
+      output_text: JSON.stringify(groundedById(item.id)),
+    });
+
+    const result = await createSummaryProvider({
+      client: { responses: { create } },
+      model: "evidence-model",
+    }).summarize({
+      source,
+      transcript: [],
+      frames: [],
+      evidence,
+      signal: new AbortController().signal,
+    });
+
+    expect(result.abstractEvidence[0]).toEqual({
+      evidenceId: item.id,
+      pageNumber: 3,
+      blockId: "pdf-p3-b2",
+      sourceQuote: "trusted text",
+    });
+    expect(result.processingNotes).toEqual([
+      { code: "OCR_OPTIONAL", message: "OCR was unavailable", severity: "warning" },
+    ]);
+    const request = create.mock.calls[0]?.[0];
+    expect(JSON.stringify(create.mock.calls)).not.toContain("C:\\private\\job");
+    expect(request.text.format.schema.properties.abstractEvidence.items.required).toEqual([
+      "evidenceId",
+    ]);
+  });
+
+  it("rejects invented, model-derived-only, and locator-mutated evidence", async () => {
+    const original = createEvidenceItem({
+      sourceId: "web:video-1@hash:one",
+      kind: "document-paragraph",
+      text: "trusted text",
+      locator: { type: "document", pageNumber: 3, blockId: "pdf-p3-b2" },
+      provenance: "original",
+    });
+    const derived = createEvidenceItem({
+      sourceId: original.sourceId,
+      kind: "document-paragraph",
+      text: "model interpretation",
+      locator: { type: "document", pageNumber: 3, blockId: "derived" },
+      provenance: "model-derived",
+    });
+    const baseInput = {
+      source,
+      transcript: [],
+      frames: [],
+      signal: new AbortController().signal,
+    };
+
+    for (const testCase of [
+      {
+        bundle: { sourceId: original.sourceId, items: [original], degraded: [] },
+        response: groundedById("ev_00000000000000000000000000000000"),
+      },
+      {
+        bundle: { sourceId: derived.sourceId, items: [derived], degraded: [] },
+        response: groundedById(derived.id),
+      },
+      {
+        bundle: { sourceId: original.sourceId, items: [original], degraded: [] },
+        response: groundedById(original.id, { evidenceId: original.id, pageNumber: 99 }),
+      },
+    ] satisfies Array<{ bundle: EvidenceBundle; response: unknown }>) {
+      const create = vi.fn().mockResolvedValue({ output_text: JSON.stringify(testCase.response) });
+      const provider = createSummaryProvider({
+        client: { responses: { create } },
+        model: "evidence-model",
+      });
+      await expect(
+        provider.summarize({ ...baseInput, evidence: testCase.bundle }),
+      ).rejects.toMatchObject({ code: "AI_EVIDENCE_INVALID" });
+    }
   });
 
   it("uses OpenAI strict schemas with every object property required and nullable evidence", async () => {

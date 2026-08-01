@@ -26,7 +26,7 @@ describe("local synthetic video E2E", () => {
     const metadata = repository.getArtifact(job.id, "publish_receipt")!.metadata as { payload: { receipt: { sourceNote: string; cards: string[]; retainedAttachments: string[] } } }; const receipt = metadata.payload.receipt;
     expect(existsSync(receipt.sourceNote)).toBe(true); expect(receipt.cards).toHaveLength(2); expect(receipt.retainedAttachments.length).toBeGreaterThan(0);
     expect(receipt.retainedAttachments.length).toBeLessThanOrEqual(value.request.screenshots.maxCount); const analyzed = Number(value.calls.find((call) => call.startsWith("analyze:"))?.split(":")[1]); expect(analyzed).toBeGreaterThan(0); expect(analyzed).toBeLessThanOrEqual(value.request.screenshots.maxCount); expect(value.calls).toContain(`summarize:${value.request.summaryInstructions}`);
-    const sourceNote = readFileSync(receipt.sourceNote, "utf8"); expect(sourceNote).toContain("完整总结"); expect(sourceNote).toContain("00:00:"); expect(sourceNote).toContain("![[attachments/");
+    const sourceNote = readFileSync(receipt.sourceNote, "utf8"); expect(sourceNote).toContain("完整总结"); expect(sourceNote).toContain("00:00:00"); expect(sourceNote).toContain("00:00:19"); expect(sourceNote).toContain("SPEAKER\\_01"); expect(sourceNote).toContain("![[attachments/");
     const first = readFileSync(receipt.cards[0]!, "utf8"); const second = readFileSync(receipt.cards[1]!, "utf8"); expect(first).toContain("linked-knowledge"); expect(second).toContain("evidence-first");
     expect(existsSync(value.sourcePath)).toBe(true); expect(readdirSync(path.join(value.cacheRoot, job.id))).toEqual([]);
 

@@ -15,19 +15,91 @@ const sourceSchema = z.object({
   canProcess: z.boolean(), reason: z.string().max(8_192).optional(), media: z.enum(["video", "audio", "text", "mixed"]),
   version: z.object({ hash: z.string().max(512).optional(), etag: z.string().max(512).optional(), modifiedAt: z.string().max(128).optional(), sizeBytes: z.number().int().nonnegative().optional(), id: z.string().max(512).optional() }).strict().optional(),
 }).strict();
+const degradationSchema = z.object({
+  code: z.string().min(1).max(128).regex(/^[A-Z0-9_.-]+$/),
+  message: z.string().min(1).max(8_192),
+}).strict();
+const bboxSchema = z.tuple([
+  z.number().finite().min(0).max(1),
+  z.number().finite().min(0).max(1),
+  z.number().finite().min(0).max(1),
+  z.number().finite().min(0).max(1),
+]).superRefine((value, context) => {
+  if (value[2] < value[0] || value[3] < value[1]) {
+    context.addIssue({ code: "custom", message: "Document bounding box is reversed" });
+  }
+});
+const documentBlockSchema = z.object({
+  blockId: z.string().min(1).max(1_024),
+  kind: z.enum(["heading", "paragraph", "list", "table", "image"]),
+  text: z.string().max(5_000_000).optional(),
+  pageNumber: z.number().int().positive().optional(),
+  bbox: bboxSchema.optional(),
+}).strict();
+const structuredDocumentSchema = z.object({
+  format: z.enum(["pdf", "docx", "pptx", "xlsx", "image"]),
+  text: z.string().max(20_000_000),
+  blocks: z.array(documentBlockSchema).max(1_000_000),
+  degraded: z.array(degradationSchema).max(10_000),
+}).strict();
 const artifactSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("media"), path: z.string().min(1).max(32_768), mediaType: z.enum(["video", "audio"]), screenshotAuthorized: z.boolean() }).strict(),
   z.object({ kind: z.literal("timed-subtitles"), path: z.string().min(1).max(32_768), format: z.enum(["vtt", "srt"]), provenance: z.enum(["platform", "user"]) }).strict(),
   z.object({ kind: z.literal("text"), text: z.string().min(1).max(20_000_000), path: z.string().min(1).max(32_768).optional(), provenance: z.enum(["platform-api", "web", "local", "original", "exported"]) }).strict(),
-  z.object({ kind: z.literal("document"), path: z.string().min(1).max(32_768), format: z.enum(["pdf", "docx"]), provenance: z.enum(["original", "exported"]) }).strict(),
+  z.object({ kind: z.literal("document"), path: z.string().min(1).max(32_768), format: z.enum(["pdf", "docx", "pptx", "xlsx", "image"]), provenance: z.enum(["original", "exported"]), structure: structuredDocumentSchema.optional() }).strict(),
 ]);
 const sourceContextSchema = z.object({ mediaAcquisition: z.literal("metadata-only").optional(), media: z.array(z.object({ mediaKey: z.string().max(256), type: z.string().max(64), url: z.string().url().max(2_048).optional() }).strict()).max(100).optional() }).strict();
-const acquiredSchema = z.object({ descriptor: sourceSchema, files: z.array(z.string().min(1).max(32_768)).max(128), text: z.string().min(1).max(20_000_000).optional(), artifacts: z.array(artifactSchema).max(256).optional(), sourceContext: sourceContextSchema.optional(), noteStrategy: z.enum(["original", "exported", "regenerate"]).optional(), notePath: z.string().min(1).max(32_768).optional() }).strict().superRefine((value, context) => { if (value.files.length === 0 && !value.text && !value.artifacts?.length) context.addIssue({ code: "custom", message: "Acquired source must contain an artifact" }); });
-const transcriptSchema = z.array(z.object({ startMs: z.number().int().nonnegative(), endMs: z.number().int().nonnegative(), text: z.string().min(1).max(1_000_000), speaker: z.string().max(1_024).optional() }).strict()).max(1_000_000);
-const evidenceSchema = z.object({ timestampMs: z.number().finite().nonnegative().optional(), framePath: z.string().max(32_768).optional(), sourceQuote: z.string().max(100_000).optional() }).strict();
+const acquiredSchema = z.object({ descriptor: sourceSchema, files: z.array(z.string().min(1).max(32_768)).max(128), text: z.string().min(1).max(20_000_000).optional(), artifacts: z.array(artifactSchema).max(256).optional(), sourceContext: sourceContextSchema.optional(), noteStrategy: z.enum(["original", "exported", "regenerate"]).optional(), notePath: z.string().min(1).max(32_768).optional() }).strict().superRefine((value, context) => {
+  if (value.files.length === 0 && !value.text && !value.artifacts?.length) context.addIssue({ code: "custom", message: "Acquired source must contain an artifact" });
+  for (const [index, artifact] of (value.artifacts ?? []).entries()) {
+    if (artifact.kind === "document" && artifact.structure && artifact.structure.format !== artifact.format) {
+      context.addIssue({ code: "custom", path: ["artifacts", index, "structure", "format"], message: "Structured document format does not match its artifact" });
+    }
+  }
+});
+const speakerSchema = z.string().regex(/^SPEAKER_\d{2,4}$/);
+const wordSchema = z.object({
+  startMs: z.number().int().nonnegative(),
+  endMs: z.number().int().nonnegative(),
+  text: z.string().min(1).max(100_000),
+  confidence: z.number().finite().min(0).max(1).optional(),
+  speaker: speakerSchema.optional(),
+}).strict().superRefine((value, context) => {
+  if (value.endMs < value.startMs) context.addIssue({ code: "custom", path: ["endMs"], message: "Word time range is reversed" });
+});
+const transcriptSegmentSchema = z.object({
+  startMs: z.number().int().nonnegative(),
+  endMs: z.number().int().nonnegative(),
+  text: z.string().min(1).max(1_000_000),
+  speaker: speakerSchema.optional(),
+  words: z.array(wordSchema).max(100_000).optional(),
+  alignment: z.enum(["native", "aligned", "estimated", "unavailable"]).optional(),
+  language: z.string().min(1).max(64).optional(),
+  confidence: z.number().finite().min(0).max(1).optional(),
+}).strict().superRefine((value, context) => {
+  if (value.endMs < value.startMs) context.addIssue({ code: "custom", path: ["endMs"], message: "Segment time range is reversed" });
+  for (const [index, word] of (value.words ?? []).entries()) {
+    if (word.startMs < value.startMs || word.endMs > value.endMs) context.addIssue({ code: "custom", path: ["words", index], message: "Word timing is outside its segment" });
+  }
+});
+const transcriptSchema = z.array(transcriptSegmentSchema).max(1_000_000);
+const evidenceSchema = z.object({
+  evidenceId: z.string().regex(/^ev_[a-f0-9]{32}$/).optional(),
+  timestampMs: z.number().int().nonnegative().optional(),
+  endTimestampMs: z.number().int().nonnegative().optional(),
+  speaker: speakerSchema.optional(),
+  pageNumber: z.number().int().positive().optional(),
+  blockId: z.string().min(1).max(1_024).optional(),
+  framePath: z.string().min(1).max(32_768).optional(),
+  sourceQuote: z.string().min(1).max(100_000).optional(),
+}).strict().superRefine((value, context) => {
+  if (Object.values(value).every((item) => item === undefined)) context.addIssue({ code: "custom", message: "Evidence reference is empty" });
+  if (value.endTimestampMs !== undefined && (value.timestampMs === undefined || value.endTimestampMs < value.timestampMs)) context.addIssue({ code: "custom", path: ["endTimestampMs"], message: "Evidence time range is invalid" });
+});
 const frameSchema = z.array(z.object({ timestampMs: z.number().finite().nonnegative(), path: z.string().min(1).max(32_768), score: z.number().finite(), ocrText: z.string().max(1_000_000), reason: z.array(z.string().max(1_024)).max(128) }).strict()).max(10_000);
 const cardSchema = z.object({ slug: z.string().min(1).max(256), title: z.string().min(1).max(4_096), summary: z.string().max(1_000_000), body: z.string().max(5_000_000), links: z.array(z.string().max(256)).max(10_000), provenance: z.enum(["extracted", "inferred", "ambiguous"]), evidence: z.array(evidenceSchema).max(100_000) }).strict();
-const summarySchema = z.object({ abstract: z.string().max(5_000_000), abstractEvidence: z.array(evidenceSchema).max(100_000), sections: z.array(z.object({ title: z.string().max(4_096), body: z.string().max(5_000_000), evidence: z.array(evidenceSchema).max(100_000) }).strict()).max(10_000), cards: z.array(cardSchema).max(10_000) }).strict();
+const processingNoteSchema = z.object({ code: z.string().min(1).max(128).regex(/^[A-Z0-9_.-]+$/), message: z.string().min(1).max(8_192), severity: z.literal("warning") }).strict();
+const summarySchema = z.object({ abstract: z.string().max(5_000_000), abstractEvidence: z.array(evidenceSchema).max(100_000), sections: z.array(z.object({ title: z.string().max(4_096), body: z.string().max(5_000_000), evidence: z.array(evidenceSchema).max(100_000) }).strict()).max(10_000), cards: z.array(cardSchema).max(10_000), processingNotes: z.array(processingNoteSchema).max(10_000).optional() }).strict();
 const receiptSchema = z.object({ sourceNote: z.string().min(1).max(32_768), cards: z.array(z.string().min(1).max(32_768)).max(10_000), retainedAttachments: z.array(z.string().min(1).max(32_768)).max(10_000), verified: z.boolean() }).strict();
 
 export interface WorkerPipeline {
@@ -40,6 +112,17 @@ export interface WorkerPipeline {
 }
 
 export interface JobWorkerOptions { repository: JobRepository; cacheRoot: string; pipeline: WorkerPipeline; workerId: string; leaseMs?: number; retry?: { maxAttempts?: number; baseDelayMs?: number }; crashHook?: (phase: "afterMarkerRenameBeforeCommit" | "afterStageCommit", stage: string) => void | Promise<void> }
+
+export function computePublishVersionHash(input: {
+  requestVersion: string;
+  source: SourceDescriptor;
+  request: JobRecord["request"];
+  transcript: TranscriptSegment[];
+  frames: FrameEvidence[];
+  summary: SummaryResult;
+}): string {
+  return `sha256:${createHash("sha256").update(JSON.stringify(input)).digest("hex")}`;
+}
 
 function adapterValue<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
@@ -145,7 +228,7 @@ export class JobWorker {
     if (!summary) throw new AppError({ code: "CHECKPOINT_MISSING", retryable: false, publicMessage: "Summary checkpoint is missing" });
     let receipt = (await this.loadCheckpoint(id, jobDir, "publish_receipt", z.object({ receipt: receiptSchema }).strict(), signal))?.receipt;
     if (state === "publishing") {
-      const versionHash = `sha256:${createHash("sha256").update(JSON.stringify({ requestVersion: claimed.versionHash, source: claimed.source, request: claimed.request, transcript, frames, summary })).digest("hex")}`;
+      const versionHash = computePublishVersionHash({ requestVersion: claimed.versionHash, source: claimed.source, request: claimed.request, transcript, frames, summary });
       if (!receipt) { repository.assertOwnership(id, claimToken); receipt = adapterValue(receiptSchema, await this.options.pipeline.publish({ jobId: id, versionHash, source: claimed.source, request: claimed.request, summary, transcript, signal })); repository.assertOwnership(id, claimToken); }
       if (!receipt.verified) throw new AppError({ code: "PUBLISH_UNVERIFIED", retryable: false, publicMessage: "Published output could not be verified" });
       if (!repository.getArtifact(id, "publish_receipt")) await this.commitCheckpointArtifacts(id, claimToken, jobDir, "publish_receipt", { receipt }, [], signal);

@@ -25,6 +25,10 @@ type ConnectorName = "baidu" | "x" | "bilibili" | "obsidian" | "feishu";
 
 export interface DoctorConfig {
   models: Record<ModelCapability, ModelSelection | { model: string }>;
+  processing?: {
+    documents: { provider: "builtin"; complexLayoutFallback: "disabled"; imageOcr: "disabled" | "optional" };
+    transcription: { wordTimestamps: "disabled" | "optional"; diarization: "disabled" };
+  };
   connectors?: Partial<Record<ConnectorName, { enabled: boolean; [key: string]: unknown }>>;
   obsidian?: { vaultPath: string };
   ai?: { provider?: "openai" | "openai-compatible"; baseUrl?: string };
@@ -230,6 +234,7 @@ const REMEDIATION = {
   baidu: "https://developer.baidu.com/",
   feishu: "https://open.feishu.cn/document/home/index",
   binaries: "https://ffmpeg.org/download.html",
+  tesseract: "https://tesseract-ocr.github.io/tessdoc/Installation.html",
   obsidian: "https://help.obsidian.md/Files+and+folders/How+Obsidian+stores+data",
 } as const;
 
@@ -275,6 +280,56 @@ async function safeEntry(
   }
 }
 
+function fixedEntry(
+  capability: string,
+  status: "available" | "disabled",
+  message: string,
+): CapabilityEntry {
+  const available = status === "available";
+  return {
+    capability,
+    enabled: available,
+    ok: available,
+    verified: available,
+    status,
+    message,
+  };
+}
+
+async function optionalBinaryEntry(
+  capability: string,
+  enabled: boolean,
+  probe: (signal: AbortSignal) => Promise<DoctorProbeResult>,
+  timeoutMs: number,
+): Promise<CapabilityEntry> {
+  if (!enabled) return fixedEntry(capability, "disabled", "disabled");
+  try {
+    const result = await withAbortTimeout(probe, { timeoutMs });
+    if (result.ok) {
+      return {
+        capability,
+        enabled: true,
+        ok: true,
+        verified: result.verified === true,
+        status: result.verified === true ? "available" : "warning",
+        message: result.verified === true ? "available and verified" : "available but not fully verified",
+        remediationUrl: REMEDIATION.tesseract,
+      };
+    }
+  } catch {
+    // Optional OCR degrades safely below.
+  }
+  return {
+    capability,
+    enabled: true,
+    ok: false,
+    verified: false,
+    status: "warning",
+    message: "optional image OCR is unavailable; text documents remain enabled",
+    remediationUrl: REMEDIATION.tesseract,
+  };
+}
+
 function apiRequest(service: "x" | "baidu", secrets: DoctorConfig["secrets"]): ApiProbeRequest {
   if (service === "x") {
     return {
@@ -302,12 +357,30 @@ export async function runDoctor(
 ): Promise<CapabilityReport> {
   const timeoutMs = options.timeoutMs ?? 10_000;
   const entries: Array<Promise<CapabilityEntry>> = [];
+  const processing = config.processing ?? {
+    documents: { provider: "builtin" as const, complexLayoutFallback: "disabled" as const, imageOcr: "optional" as const },
+    transcription: { wordTimestamps: "optional" as const, diarization: "disabled" as const },
+  };
+  entries.push(Promise.resolve(fixedEntry("processing:documents:builtin", "available", "built-in bounded document parsing is available")));
+  entries.push(Promise.resolve(fixedEntry("processing:complex-layout-fallback", "disabled", "disabled by security policy")));
+  entries.push(Promise.resolve(fixedEntry(
+    "processing:word-timestamps",
+    processing.transcription.wordTimestamps === "optional" ? "available" : "disabled",
+    processing.transcription.wordTimestamps === "optional" ? "optional provider-native word timestamps with safe fallback" : "disabled",
+  )));
+  entries.push(Promise.resolve(fixedEntry("processing:diarization", "disabled", "disabled by security policy")));
+  entries.push(optionalBinaryEntry(
+    "processing:image-ocr",
+    processing.documents.imageOcr === "optional",
+    (signal) => probes.binary("tesseract", ["--version"], { shell: false }, signal),
+    Math.max(1_000, timeoutMs),
+  ));
   for (const capability of ["transcription", "vision", "summary"] as const) {
     const selection = normalizeModel(config, capability);
     const capabilityKey = config.secrets?.[`${capability}ApiKey`] ?? config.secrets?.aiApiKey;
     entries.push(safeEntry(`model:${capability}`, Boolean(capabilityKey), (signal) => probes.model(selection, capability, { bearerToken: capabilityKey }, signal), REMEDIATION.openai, timeoutMs));
   }
-  for (const binary of ["ffmpeg", "ffprobe", "yt-dlp", "tesseract"] as const) {
+  for (const binary of ["ffmpeg", "ffprobe", "yt-dlp"] as const) {
     const mediaEnabled = true;
     const enabled = ((binary === "ffmpeg" || binary === "ffprobe") && mediaEnabled) || (binary === "yt-dlp" && config.connectors?.bilibili?.enabled === true);
     const versionArgs = binary === "ffmpeg" || binary === "ffprobe" ? ["-version"] : ["--version"];

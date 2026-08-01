@@ -14,10 +14,12 @@ import type { AppConfig } from "../config/schema.js";
 import { openDatabase } from "../db/database.js";
 import type { FrameEvidence, OutputAdapter, SourceConnector, SourceKind, SummaryProvider, TranscriptSegment, TranscriptionProvider, VisionProvider } from "../domain/contracts.js";
 import { AppError } from "../domain/errors.js";
+import { buildEvidenceBundle } from "../evidence/normalize.js";
 import { JobRepository } from "../jobs/repository.js";
 import { JobService, type DigestService } from "../jobs/service.js";
 import { JobWorker, type JobWorkerOptions, type WorkerPipeline } from "../jobs/worker.js";
 import { MediaProcessor } from "../media/process.js";
+import { createTesseractCliOcrEngine, type OcrEngine } from "../media/ocr.js";
 import { DailyDigestService } from "../notifications/digest.js";
 import { FeishuBotDelivery, LarkCliDelivery, RepositoryDigestStepStore } from "../notifications/feishu.js";
 import { createObsidianOutputAdapter } from "../outputs/obsidian.js";
@@ -38,6 +40,7 @@ export interface RuntimeDependencies {
   visionProvider?: VisionProvider;
   summaryProvider?: SummaryProvider;
   outputAdapter?: OutputAdapter;
+  documentOcrEngine?: OcrEngine;
   mediaProcessorFactory?: (signal: AbortSignal) => Pick<MediaProcessor, "prepare">;
 }
 export interface DefaultRuntimeOptions { cwd?: string; environment?: Environment; dependencies?: RuntimeDependencies; worker?: Partial<Pick<JobWorkerOptions, "workerId" | "retry" | "crashHook" | "leaseMs">> }
@@ -103,7 +106,7 @@ function pipeline(config: AppConfig, repository: JobRepository, sourceConnectors
       }
       try {
         if (subtitleTranscript) return { transcript: subtitleTranscript, files: [audioPath, ...candidates.map((candidate) => candidate.path)] };
-        const provider = dependencies.transcriptionProvider ?? createTranscriptionProvider(transcription() as unknown as Parameters<typeof createTranscriptionProvider>[0]); const transcript = await provider.transcribe({ mediaPath: audioPath, signal });
+        const provider = dependencies.transcriptionProvider ?? createTranscriptionProvider({ ...(transcription() as unknown as Parameters<typeof createTranscriptionProvider>[0]), wordTimestamps: config.processing.transcription.wordTimestamps !== "disabled" }); const transcript = await provider.transcribe({ mediaPath: audioPath, signal });
         return { transcript, files: [audioPath, ...candidates.map((candidate) => candidate.path)] };
       } catch (error) { await removeOwnedDirectory(targetDir, ready); throw error; }
     },
@@ -121,7 +124,20 @@ function pipeline(config: AppConfig, repository: JobRepository, sourceConnectors
       const sourceParts = texts.length ? texts : acquired.text ? [acquired.text] : [];
       if (acquired.sourceContext) sourceParts.push(JSON.stringify({ sourceContext: acquired.sourceContext }));
       const sourceText = sourceParts.join("\n\n");
-      return provider.summarize({ source, transcript, frames, ...(sourceText ? { sourceText } : {}), instructions: request.summaryInstructions, signal });
+      const hasImageDocument = acquired.artifacts?.some(
+        (artifact) => artifact.kind === "document" && artifact.format === "image",
+      ) ?? false;
+      const evidence = await buildEvidenceBundle({
+        source,
+        acquired,
+        transcript,
+        frames,
+        signal,
+        ...(hasImageDocument && config.processing.documents.imageOcr !== "disabled"
+          ? { ocrEngine: dependencies.documentOcrEngine ?? createTesseractCliOcrEngine() }
+          : {}),
+      });
+      return provider.summarize({ source, transcript, frames, evidence, ...(sourceText ? { sourceText } : {}), instructions: request.summaryInstructions, signal });
     },
     async publish({ source, request, summary: result, transcript, versionHash, signal }) { if (!output) throw new AppError({ code: "OBSIDIAN_DISABLED", retryable: false, publicMessage: "Obsidian publishing is disabled" }); return output.publish({ source, summary: result, signal }, { versionHash, transcriptReference: `${transcript.length} timestamped segments`, project: request.obsidian.project, tags: request.obsidian.tags }); },
     async cleanup({ jobId, retainedPaths }) { await cache.cleanupJob(jobId, retainedPaths); },

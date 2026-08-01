@@ -23,11 +23,32 @@ export function timestamp(value: number | undefined): string {
   const seconds = Math.floor(value / 1_000); const hours = Math.floor(seconds / 3_600); const minutes = Math.floor((seconds % 3_600) / 60);
   return [hours, minutes, seconds % 60].map((part) => String(part).padStart(2, "0")).join(":");
 }
+function evidenceLocation(evidence: EvidenceReference): string[] {
+  if (evidence.pageNumber !== undefined || evidence.blockId) {
+    return [
+      ...(evidence.pageNumber !== undefined ? [`第 ${evidence.pageNumber} 页`] : []),
+      ...(evidence.blockId ? [safeMarkdown(evidence.blockId)] : []),
+    ];
+  }
+  if (evidence.timestampMs !== undefined) {
+    return [
+      evidence.endTimestampMs === undefined
+        ? timestamp(evidence.timestampMs)
+        : `${timestamp(evidence.timestampMs)}–${timestamp(evidence.endTimestampMs)}`,
+      ...(evidence.speaker ? [safeMarkdown(evidence.speaker)] : []),
+    ];
+  }
+  return [];
+}
 function evidenceLine(evidence: EvidenceReference, sourceUrl: string, attachmentBySource: ReadonlyMap<string, string>): string {
-  const parts = ["-", ...(evidence.timestampMs === undefined ? [] : [timestamp(evidence.timestampMs)]), `来源: <${sourceUrl}>`];
+  const parts = [
+    ...(evidence.evidenceId ? [safeMarkdown(evidence.evidenceId)] : []),
+    ...evidenceLocation(evidence),
+    `来源: <${sourceUrl}>`,
+  ];
   if (evidence.framePath) { const target = attachmentBySource.get(evidence.framePath); if (target) parts.push(`截图: ![[${target}]]`); }
   if (evidence.sourceQuote) parts.push(`引文: ${safeMarkdown(evidence.sourceQuote)}`);
-  return parts.join(" · ");
+  return `- ${parts.join(" · ")}`;
 }
 function evidenceLines(items: readonly EvidenceReference[], sourceUrl: string, attachments: ReadonlyMap<string, string>): string {
   return items.map((item) => evidenceLine(item, sourceUrl, attachments)).join("\n") || "- 无";
@@ -38,8 +59,11 @@ export function renderSourceNote(context: RenderContext): string {
   const sections = context.summary.sections.map((section) => `### ${safeMarkdown(section.title)}\n\n${safeMarkdown(section.body)}\n\n${evidenceLines(section.evidence, url, context.attachmentBySource)}`).join("\n\n");
   const screenshots = [...new Set([...context.attachmentBySource.values()])].map((target) => `- ![[${target}]] · 来源: <${url}>`).join("\n") || "- 无";
   const cards = context.summary.cards.map((card) => `- [[${context.cardTargetBySlug.get(card.slug)!}]]`).join("\n") || "- 无";
+  const processingNotes = context.summary.processingNotes?.length
+    ? `\n\n## 处理说明\n\n${context.summary.processingNotes.map((note) => `- ${safeMarkdown(note.code)}: ${safeMarkdown(note.message)}`).join("\n")}`
+    : "";
   const tags = context.tags?.length ? `\ntags:\n${context.tags.map((tag) => `  - ${yaml(tag)}`).join("\n")}` : "\ntags: []";
-  return `---\nplatform: ${yaml(context.source.kind)}\ncontent_id: ${yaml(context.source.contentId)}\nversion_hash: ${yaml(context.versionHash)}\ntitle: ${yaml(context.source.title)}\nsource_url: ${yaml(url)}\nproject: ${yaml(context.project ?? "Inbox")}${tags}\n---\n\n# ${safeMarkdown(context.source.title)}\n\n## 完整总结\n\n${safeMarkdown(context.summary.abstract)}\n\n${evidenceLines(context.summary.abstractEvidence, url, context.attachmentBySource)}\n\n## 章节\n\n${sections || "无"}\n\n## 关键截图\n\n${screenshots}\n\n## 行动项\n\n- 待人工确认\n\n## 主题知识卡片\n\n${cards}\n\n## 转录引用\n\n${context.transcriptReference ? safeMarkdown(context.transcriptReference) : "未提供"}\n`;
+  return `---\nplatform: ${yaml(context.source.kind)}\ncontent_id: ${yaml(context.source.contentId)}\nversion_hash: ${yaml(context.versionHash)}\ntitle: ${yaml(context.source.title)}\nsource_url: ${yaml(url)}\nproject: ${yaml(context.project ?? "Inbox")}${tags}\n---\n\n# ${safeMarkdown(context.source.title)}\n\n## 完整总结\n\n${safeMarkdown(context.summary.abstract)}\n\n${evidenceLines(context.summary.abstractEvidence, url, context.attachmentBySource)}\n\n## 章节\n\n${sections || "无"}\n\n## 关键截图\n\n${screenshots}${processingNotes}\n\n## 行动项\n\n- 待人工确认\n\n## 主题知识卡片\n\n${cards}\n\n## 转录引用\n\n${context.transcriptReference ? safeMarkdown(context.transcriptReference) : "未提供"}\n`;
 }
 
 export function renderCardNote(card: KnowledgeCard, context: RenderContext, linkedSlugs: ReadonlySet<string>): string {

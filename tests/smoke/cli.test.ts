@@ -72,6 +72,7 @@ describe("CLI entrypoints", () => {
       expect(exitCode).toBe(0);
       prompt.assertExhausted();
       expect(readFileSync(path.join(directory, "mscs.config.yaml"), "utf8")).not.toContain(secret);
+      expect(readFileSync(path.join(directory, "mscs.config.yaml"), "utf8")).toContain("processing:");
       expect(readFileSync(path.join(directory, ".env"), "utf8")).toContain(secret);
       expect([...capture.output, ...capture.errors].join("\n")).not.toContain(secret);
       expect(capture.output.join("\n")).toMatch(/unverified.*doctor.*before processing/i);

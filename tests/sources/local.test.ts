@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFil
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { LocalFileConnector } from "../../src/sources/local/connector.js";
 
@@ -40,4 +40,39 @@ describe("LocalFileConnector", () => {
     await expect(connector.acquire({ source: real, signal }, target)).rejects.toMatchObject({ code: "LOCAL_TARGET_EXISTS" });
     expect(existsSync(real)).toBe(true);
   });
+
+  it.each([".pdf", ".docx", ".pptx", ".xlsx", ".png"])(
+    "acquires local %s as a document artifact",
+    async (extension) => {
+      const root = mkdtempSync(path.join(tmpdir(), "mscs-local-doc-"));
+      const source = path.join(root, `note${extension}`);
+      const target = path.join(root, "job");
+      mkdirSync(target);
+      writeFileSync(source, "document-bytes");
+      const extractStructured = vi.fn(async (_file: string, format: string) => ({
+        format,
+        text: format === "image" ? "" : "document text",
+        blocks: [],
+        degraded: [],
+      }));
+      const connector = new LocalFileConnector({
+        extractStructuredDocument: extractStructured as never,
+      });
+
+      const acquired = await connector.acquire(
+        { source, signal: new AbortController().signal },
+        target,
+      );
+
+      expect(acquired.descriptor.media).toBe("text");
+      expect(acquired.artifacts).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "document",
+            format: extension === ".png" ? "image" : extension.slice(1),
+          }),
+        ]),
+      );
+    },
+  );
 });

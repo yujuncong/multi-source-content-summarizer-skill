@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createSystemDoctorProbes,
   formatDoctorReport,
@@ -54,6 +54,28 @@ function fakeProbes(): DoctorProbes {
 }
 
 describe("runDoctor", () => {
+  it("reports safe processing capabilities without probing blocked external binaries", async () => {
+    const probes = fakeProbes();
+    probes.binary = vi.fn(async () => ({ ok: true, verified: true }));
+    const report = await runDoctor({
+      models: { transcription: { model: "a" }, vision: { model: "b" }, summary: { model: "c" } },
+      connectors: {},
+      processing: {
+        documents: { provider: "builtin", complexLayoutFallback: "disabled", imageOcr: "optional" },
+        transcription: { wordTimestamps: "optional", diarization: "disabled" },
+      },
+      secrets: {},
+    }, probes);
+
+    expect(report).toEqual(expect.arrayContaining([
+      expect.objectContaining({ capability: "processing:documents:builtin", status: "available", verified: true }),
+      expect.objectContaining({ capability: "processing:image-ocr", status: "available", verified: true }),
+      expect.objectContaining({ capability: "processing:diarization", status: "disabled" }),
+    ]));
+    expect(probes.binary).not.toHaveBeenCalledWith("docling", expect.anything(), expect.anything(), expect.anything());
+    expect(probes.binary).not.toHaveBeenCalledWith("whisperx", expect.anything(), expect.anything(), expect.anything());
+  });
+
   it("always probes FFmpeg and ffprobe because the local media connector is bundled", async () => {
     const calls: string[] = []; const probes = fakeProbes(); probes.binary = async (binary) => { calls.push(binary); return { ok: true, verified: true }; };
     const report = await runDoctor({ models: { transcription: { model: "a" }, vision: { model: "b" }, summary: { model: "c" } }, connectors: {}, secrets: {} }, probes);

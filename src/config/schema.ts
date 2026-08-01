@@ -29,6 +29,35 @@ const aiConfigSchema = z
     }
   });
 
+const processingConfigSchema = z.object({
+  documents: z.object({
+    provider: z.literal("builtin").default("builtin"),
+    complexLayoutFallback: z.literal("disabled").default("disabled"),
+    imageOcr: z.enum(["disabled", "optional"]).default("optional"),
+  }).strict().default({
+    provider: "builtin",
+    complexLayoutFallback: "disabled",
+    imageOcr: "optional",
+  }),
+  transcription: z.object({
+    wordTimestamps: z.enum(["disabled", "optional"]).default("optional"),
+    diarization: z.literal("disabled").default("disabled"),
+  }).strict().default({
+    wordTimestamps: "optional",
+    diarization: "disabled",
+  }),
+}).strict().default({
+  documents: {
+    provider: "builtin",
+    complexLayoutFallback: "disabled",
+    imageOcr: "optional",
+  },
+  transcription: {
+    wordTimestamps: "optional",
+    diarization: "disabled",
+  },
+});
+
 export const appConfigSchema = z
   .object({
     cacheRoot: z.string().trim().min(1),
@@ -45,6 +74,7 @@ export const appConfigSchema = z
       })
       .strict(),
     ai: aiConfigSchema.optional(),
+    processing: processingConfigSchema,
     connectors: z.object({
       baidu: z.object({ enabled: z.boolean(), authMode: z.literal("oauth2-access-token").optional() }).strict().optional(),
       x: z.object({ enabled: z.boolean(), authMode: z.literal("oauth2-pkce-user").optional() }).strict().optional(),

@@ -9,7 +9,7 @@ Source media is copied or downloaded into a private job cache. Successful jobs d
 - Node.js 22.13.0 or newer.
 - `ffmpeg` and `ffprobe` for audio/video processing.
 - `yt-dlp` only for Bilibili ingestion.
-- Optional system `tesseract` plus the exact language data you need; missing OCR does not block other capabilities.
+- Optional system `tesseract` plus the exact language data you need for document-image and video-frame OCR; missing OCR does not block other capabilities.
 - An authorized Obsidian vault directory. The cache must be outside the vault, and neither directory may contain the other.
 - API credentials only for capabilities you enable.
 
@@ -40,6 +40,21 @@ Re-run the copy after updating the repository. The MCP runtime remains in the cl
 Choose `openai` or `openai-compatible` independently for transcription, vision, and summary. Setup explicitly asks whether to use one shared AI key (`AI_API_KEY`) or separate `TRANSCRIPTION_API_KEY`, `VISION_API_KEY`, and `SUMMARY_API_KEY` values. Each secret is collected with terminal echo suppressed, preserved on rerun unless replaced, and never written to YAML. Setup is explicitly unverified until `mscs doctor` succeeds; do not process sources before that check. Each capability keeps its own model ID and optional HTTPS `baseUrl`, so later providers can be added behind the existing capability interfaces without changing the job pipeline.
 
 The doctor exits successfully when optional external capabilities are not configured and reports them as `disabled`. An enabled capability that fails authentication, binary, filesystem, or endpoint checks is reported as failed.
+
+Setup writes the safe phase-one processing profile below. The built-in parsers are the only enabled document provider. Docling and WhisperX are not installed, invoked, or offered by setup because their scanned repositories did not satisfy this project's Skill-installation security gate. Their capability families remain future provider boundaries, not active dependencies.
+
+```yaml
+processing:
+  documents:
+    provider: builtin
+    complexLayoutFallback: disabled
+    imageOcr: optional
+  transcription:
+    wordTimestamps: optional
+    diarization: disabled
+```
+
+`wordTimestamps: optional` requests provider-native word timing when supported and safely falls back to segment timing when the selected transcription endpoint does not support that modality. Diarization is disabled; when an injected trusted provider supplies speakers, only anonymous labels such as `SPEAKER_01` are accepted. `mscs doctor --json` reports these choices and probes Tesseract only when image OCR is optional.
 
 ## Start the system
 
@@ -86,8 +101,8 @@ Restart the Codex client after editing configuration and verify with `/mcp` or `
 
 ## Sources and credentials
 
-- Local file: pass an absolute path with `kind: "local"`. Only supported regular audio/video files are copied; relative paths, symlinks, junctions, and unsupported extensions are rejected.
-- Baidu Netdisk: create a Baidu developer application and register one exact fixed loopback callback such as `http://127.0.0.1:53682/oauth/baidu/callback`. Complete the authorization-code flow in the official app, request read-only scopes, then store only the resulting access token as `BAIDU_ACCESS_TOKEN`. Use `baidu:path:/folder/video.mp4` or `baidu:file:123456`. Text, PDF, and DOCX primary files or accessible same-name note sidecars bypass FFmpeg; PDF/DOCX extraction is local and bounded by file, page, ZIP-entry, decompression, and text limits.
+- Local file: pass an absolute path with `kind: "local"`. Supported documents are `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.png`, `.jpg`, `.jpeg`, `.tif`, `.tiff`, and `.webp`, in addition to the listed audio/video formats. Only real regular files are copied; relative paths, symlinks, junctions, and unsupported extensions are rejected.
+- Baidu Netdisk: create a Baidu developer application and register one exact fixed loopback callback such as `http://127.0.0.1:53682/oauth/baidu/callback`. Complete the authorization-code flow in the official app, request read-only scopes, then store only the resulting access token as `BAIDU_ACCESS_TOKEN`. Use `baidu:path:/folder/video.mp4` or `baidu:file:123456`. Text and supported document primary files or accessible same-name note sidecars bypass FFmpeg. Supported document formats match local ingestion: PDF, DOCX, PPTX, XLSX, PNG, JPEG, TIFF, and WebP. Extraction is local and bounded by file, page, ZIP-entry, decompression, and text limits.
 - Bilibili: install `yt-dlp`; only public Bilibili ingestion is shipped in version 1. Platform subtitles are parsed directly into timestamped segments. When screenshots are requested, verified public media is also downloaded within the configured size bound and used only for frame evidence; with screenshot policy `none`, subtitle-first jobs do not download media. This release does not support authenticated Bilibili sessions or cookies.
 - X: use an OAuth 2.0 PKCE user-context token with `tweet.read` and `users.read` as `X_USER_ACCESS_TOKEN`. Thread acquisition keeps only posts by the root author and excludes third-party replies. Attached X media is retained as bounded, untrusted metadata-only context; version 1 does not download X media.
 - Web: only public HTTP(S) articles are accepted; redirects, DNS results, response size, login/paywall signals, and SSRF targets are checked.
@@ -97,6 +112,17 @@ Detailed least-privilege setup and troubleshooting are in [the setup reference](
 ## Obsidian output
 
 Each completed source produces `Sources/*.md`, `Cards/*.md`, and content-hashed `attachments/evidence-*` inside the authorized vault (or staging root). Notes distinguish synthesis from provenance, preserve timestamp links, embed retained screenshots, and add only validated bidirectional card links. Existing notes are replaced only for the same stable source identity and are verified byte-for-byte before success is recorded.
+
+Every model-selected citation is resolved by the host from a stable `evidenceId`; the model cannot invent page numbers, timestamps, quotes, speakers, or local paths. Typical rendered citations look like:
+
+```markdown
+- ev\_0123456789abcdef0123456789abcdef · 第 1 页 · pdf\-p1\-b1 · 引文: source text
+- ev\_fedcba9876543210fedcba9876543210 · 00:03:12–00:03:18 · SPEAKER\_01 · 引文: spoken text
+```
+
+Platform subtitles are preferred over audio transcription. Provider-native word timestamps are used when available; segment timestamps remain valid evidence when word timing is unavailable. The built-in parser preserves PDF pages and block IDs, DOCX structure, PPTX slide/block positions, and XLSX sheet/row blocks. Complex-layout fallback is disabled. Image OCR failure completes with a visible `DOCUMENT_STRUCTURE_DEGRADED` processing note and never fabricates text; a completely unreadable or malformed PDF is rejected instead of being silently summarized.
+
+After verified publication, copied/downloaded sources, extracted audio, checkpoints, and uncited frames are deleted. Only screenshots or document images actually cited in the published note are copied into and retained under the vault's `attachments/` directory. Original local and remote sources are never deleted.
 
 ## Feishu delivery
 
