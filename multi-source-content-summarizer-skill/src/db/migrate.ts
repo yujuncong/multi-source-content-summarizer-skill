@@ -78,6 +78,72 @@ function migrateUnsafe(database: Database.Database): void {
       updated_at TEXT NOT NULL,
       sent_at TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS source_snapshots (
+      hash TEXT PRIMARY KEY,
+      source_job_id TEXT NOT NULL UNIQUE REFERENCES jobs(id) ON DELETE CASCADE,
+      source_json TEXT NOT NULL,
+      version_hash TEXT NOT NULL,
+      snapshot_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS collections (
+      id TEXT PRIMARY KEY,
+      collection_key TEXT NOT NULL UNIQUE,
+      request_json TEXT NOT NULL,
+      missing_source_policy TEXT NOT NULL,
+      state TEXT NOT NULL,
+      checkpoint_state TEXT,
+      error_json TEXT,
+      claimed_at TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      worker_token TEXT,
+      worker_id TEXT,
+      lease_until TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS collections_claimable_index ON collections(state, lease_until, created_at);
+
+    CREATE TABLE IF NOT EXISTS collection_members (
+      collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+      ordinal INTEGER NOT NULL,
+      job_id TEXT NOT NULL REFERENCES jobs(id),
+      version_hash TEXT NOT NULL,
+      snapshot_hash TEXT REFERENCES source_snapshots(hash),
+      source_json TEXT NOT NULL,
+      missing_code TEXT,
+      PRIMARY KEY (collection_id, job_id),
+      UNIQUE (collection_id, ordinal)
+    );
+
+    CREATE TABLE IF NOT EXISTS collection_stages (
+      collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+      stage TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (collection_id, stage)
+    );
+
+    CREATE TABLE IF NOT EXISTS source_distillations (
+      cache_key TEXT PRIMARY KEY,
+      source_snapshot_hash TEXT NOT NULL REFERENCES source_snapshots(hash) ON DELETE CASCADE,
+      source_job_id TEXT NOT NULL REFERENCES jobs(id),
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS source_distillations_snapshot_index ON source_distillations(source_snapshot_hash);
+
+    CREATE TABLE IF NOT EXISTS collection_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+      from_state TEXT NOT NULL,
+      to_state TEXT NOT NULL,
+      error_json TEXT,
+      created_at TEXT NOT NULL
+    );
   `);
 
   const digestColumns = new Set(
